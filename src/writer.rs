@@ -289,7 +289,7 @@ pub(crate) fn write(structure: &Structure) -> Result<String, Error> {
         &[
             "_atom_site_label",
             "_atom_site_type_symbol",
-            "_atom_site_symmetry_multiplicity",
+            "_atom_site_site_symmetry_multiplicity",
             "_atom_site_fract_x",
             "_atom_site_fract_y",
             "_atom_site_fract_z",

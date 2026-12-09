@@ -100,11 +100,11 @@ files), one file whose Hall and Hermann-Mauguin symbols disagree, and one
 naming the cubic `P 42 3 2` for an orthorhombic cell, all read right or
 refused since.
 
-The whole archive, all 521,901 files: no crash; cifmi reads 519,195,
+The whole archive, all 521,901 files: no crash; cifmi reads 519,211,
 every refusal class counted (no atom sites 1,571, a site over 1.1 full
-693, modulated 295, a cell without the symmetry of its operations 53, no
-cell 46, and 48 one-offs); 0.46% of the files carry colliding atoms, 0.3%
-an overfull site, 0.16% listed multiplicities that differ from their
+693, modulated 295, a cell without the symmetry of its operations 52, no
+cell 46, and 33 one-offs); 0.41% of the files carry colliding atoms, 0.3%
+an overfull site, 0.11% listed multiplicities that differ from their
 orbits, 0.05% a cell that departs slightly from the symmetry of its
 operations. Of the 10,077 files refused or flagged, where the declared
 formula decides a reading in doubt it sides with cifmi 115 times and
@@ -112,6 +112,33 @@ against it 28, 18 of those being formulas that count dummy atoms listed at
 placeholder coordinates; 19 partly occupied sites near a special position
 that the distance alone read against the formula are settled by the
 declared contents since.
+
+What the file says of a site near a special position is checked against
+what its refinement held. SHELXL files that embed their instruction file
+(`_shelx_res_file`) give each atom's site occupation factor. Of the 93,483
+atoms in them with a site-symmetry order above 1, 99.8% list the factor
+times the order as their occupancy, the occupancy of one site on the
+special position. That holds for 2,496 of the 2,502 whose images lie
+0.001 to 0.05 Å apart, and for 88 of the 91 whose images lie 0.05 to
+0.5 Å apart. Read on the special position, as the order says, such a site
+holds what the refinement held. Read as separate images, it would hold
+twice that or more. The flags are as reliable. In a sample of 20,000 files
+(seed 20261209), 12,937 of the 13,012 sites with `S` among their flags and
+no negative disorder group lie on a special position (99.4%), and 9,370 of
+the 9,378 with a negative disorder group and no `S` lie at a general
+position (99.9%).
+
+A fingerprint of every reading of the archive (§7), taken before and after
+the file's word came first (§12), differs in 358 files. 322 change their
+atoms: 317 read fewer, where the file places a site on a special position,
+and 5 read more, where it gives a site the multiplicity of a general
+position. The declared formula × Z is met in 154 more of them and in 33
+fewer. In the 65 that embed their SHELXL instruction file, it gives a site
+occupation factor for 92 of the sites that change. 89 of them now hold as
+many atoms as the refinement gave them, and 3 riding hydrogen atoms whose
+listed occupancy is the factor itself held that many before. The other 36
+files change only their diagnostics, 32 of them no longer reporting a site
+the file now places.
 
 No reader is the arbiter; objective checks are (§10).
 
@@ -202,17 +229,17 @@ nothing falls back to another reading.
 | Lexer, data names | CIF 1.1 and 2.0 syntax; case-insensitive and DDLm names; the last duplicate wins and is reported |
 | Missing values | the CIF dictionary's defaults: occupancy 1 (also for `.`), and cell angles 90° (reported). Rows listing only placeholder coordinates (`? ? ?`) are skipped and reported |
 | Unreadable numbers | coordinates, cell and occupancy an error; displacement ignored and reported; an unreadable oxidation number leaves its atom type without one, the others keeping theirs, and is reported |
-| Symmetry | listed operations: every one must be readable, and together they must close as a group, else an error; translations within 0.001 of a multiple of 1/24 (`0.3333`) are read as it; a repeated operation is dropped and reported. Else the settings table by Hall symbol, Hermann-Mauguin symbol (with `:1`, `:2`, `:S`, `:Z`, `:H`, `:R`, `e` glides, and the old cubic `F d 3 m` for `F d -3 m`; a short monoclinic symbol on unique axis b where the table knows it so, on the axis `:a`, `:b` or `:c` names, and otherwise on every axis that has it: `P 21/b` is `P 1 1 21/b` or `P 21/b 1 1`), then number; nothing given: P1, reported. A name the table lacks is an error; names that disagree with each other are reported and the settings of each stay candidates for the atoms to settle (next row); names that disagree with the listed operations are reported |
+| Symmetry | listed operations (`_space_group_symop_operation_xyz`, else the older `_symmetry_equiv_pos_as_xyz`): every one must be readable, and together they must close as a group, else an error; translations within 0.001 of a multiple of 1/24 (`0.3333`) are read as it; a repeated operation is dropped and reported. Else the settings table by Hall symbol, Hermann-Mauguin symbol (with `:1`, `:2`, `:S`, `:Z`, `:H`, `:R`, `e` glides, and the old cubic `F d 3 m` for `F d -3 m`; a short monoclinic symbol on unique axis b where the table knows it so, on the axis `:a`, `:b` or `:c` names, and otherwise on every axis that has it: `P 21/b` is `P 1 1 21/b` or `P 21/b 1 1`), then number; nothing given: P1, reported. A name the table lacks is an error; names that disagree with each other are reported and the settings of each stay candidates for the atoms to settle (next row); names that disagree with the listed operations are reported |
 | Setting left open | the settings the name admits, and the other origin choice or axes of a setting it names exactly, settled by the atoms (an expanded listing fits only its own setting; otherwise the setting without colliding atoms whose orbits match the listed multiplicities), then the cell's declared contents (`_chemical_formula_sum` × `_cell_formula_units_Z`, within 1.5 %), then the cell (rhombohedral or hexagonal axes; the unique axis of a monoclinic cell), then the setting the file names, then the table's reference setting; the choice is reported |
 | Elements | the type symbol, else the label: the first two characters in title case when they name an element (`FE1` is Fe), else the first alone (`O2-` is O), else a capital with its lowercase letters; `Ow` and `Hw` are water's O and H; the pseudo-atoms `Wat`, `OH` and `OH2` are read as O and `NO3` as N, each reported; deuterium stays D; a symbol naming no element is an error |
-| Coordinates | values within 1e-4 (relative) of 1/3 or 2/3 snap to them, and stay thirds as the site moves onto its special position. Images within the site tolerance are one atom, onto their mean over the subgroup the operations that bring them there generate (a tolerance can cut between two mirror images of a site; the subgroup restores the other); where the special position ties a third to a coordinate the file lists less precisely, so that the mean would move the third (F1 of COD 1528562 on (x, ½ − x, ¼), listed at (−0.1667, 0.6667)), onto the point of the special position nearest the mean with the thirds kept, (−⅙, ⅔). Images within 0.05 Å are one atom on the special position where the site's occupancy forbids separate atoms there; where it allows them, the file's site symmetry order or multiplicity decides, then the cell's declared contents (the formula × Z: the reading that holds them, where every reading holding them agrees; such sites are settled together, up to 16 at a time), and failing those the distance does (on it within 0.015 Å, an atom split around it beyond), reported |
+| Coordinates | values within 1e-4 (relative) of 1/3 or 2/3 snap to them, and stay thirds as the site moves onto its special position. Images within the site tolerance are one atom, onto their mean over the subgroup the operations that bring them there generate (a tolerance can cut between two mirror images of a site; the subgroup restores the other); where the special position ties a third to a coordinate the file lists less precisely, so that the mean would move the third (F1 of COD 1528562 on (x, ½ − x, ¼), listed at (−0.1667, 0.6667)), onto the point of the special position nearest the mean with the thirds kept, (−⅙, ⅔). Images farther apart are placed by the file's own word on the site, as the CIF dictionary defines it: its site-symmetry order (`_atom_site_site_symmetry_order`) or multiplicity (`_atom_site_site_symmetry_multiplicity`, else `_atom_site_symmetry_multiplicity`, the name it replaces), wherever the subgroup of that order lies within 0.5 Å, the collision distance (a site listed off the special position it declares, its images 0.05 Å or more apart, is reported); then a special-position constraint among its refinement flags (`S` in `_atom_site_refinement_flags_posn`, else in `_atom_site_refinement_flags`), which puts a site at a general position on the special position its images within 0.05 Å give, or else the nearest; and a negative `_atom_site_disorder_group` (disordered about a special position), which keeps it split. A constraint and a negative group together say nothing of a site at a general position. No reading stands that keeps images within 0.05 Å apart while the site's occupancy puts more than one atom among them: there the site is one atom on its special position. A site within 0.05 Å of a special position that the file says nothing of is settled by the cell's declared contents (the formula × Z: the reading that holds them, where every reading holding them agrees; such sites are settled together, up to 16 at a time), and failing those by the distance (on it within 0.015 Å, an atom split around it beyond), reported |
 | Rows on one position | merged up to symmetry, their occupancies adding, except that a row repeats its site's atom, read once and reported, when the listing is already expanded or when adding it would fill the site past the occupancy tolerance with an equal occupancy. Sites the file lists apart that end on one position, within the site tolerance up to symmetry, once on their special positions (N1 and N1' of COD 7234017, listed 1e-4 apart, both onto (x, 2x, ¼)) or once written to the decimals cifmi writes (§7) are one site by the same rules, placed again as one, and reported: their positions are compared as written, where reading the written text compares them |
 | Expansion | per site, exact orbits |
 | Dummy atoms | skipped (`_atom_site_calc_flag dum`), reported |
 | Occupancy above 1 | a site total up to 1.1 is scaled to a full site and reported; beyond, an error, a hydrogen placed on its oxygen included |
 | Displacement | U, or B/8π² where a row lists no U, or U_eq from the anisotropic displacements when no isotropic value is listed; a nonpositive value is ignored and reported |
 | Modulated and magnetic structures | an error |
-| Checks | listed multiplicities against the orbits (a column of site-symmetry orders under `_atom_site_symmetry_multiplicity`, as SHELXL-97 and -93 write it, is read as orders); atoms closer than 0.5 Å holding more than one atom between them (reported) |
+| Checks | listed multiplicities against the orbits (`_atom_site_site_symmetry_multiplicity`, else `_atom_site_symmetry_multiplicity`; a column holding site-symmetry orders, as SHELXL writes them under either name, is read as orders, judged on the sites whose position settles their orbit); atoms closer than 0.5 Å holding more than one atom between them (reported) |
 
 The tolerances are `CifOptions`: the site tolerance (1e-4, fractional, per
 axis), the thirds tolerance (1e-4, relative), the occupancy tolerance (1.1)
@@ -234,7 +261,7 @@ is an error with the reason.
 | Cell | `_cell_length_a` to `_cell_angle_gamma`, as the structure has them |
 | Contents | `_chemical_formula_sum` in Hill order (C, H, then the other elements alphabetically; without carbon, all alphabetically) and `_cell_formula_units_Z`, from the multiplicities and the occupancies as written: Z is the greatest common divisor of the amounts where all are whole to the written precision, else 1 |
 | Operations | `_space_group_symop_id` and `_space_group_symop_operation_xyz`: every operation, centring included, in the structure's order, as `-x+1/2, y, -z+3/4`; translations that are multiples of 1/24 as fractions, others as decimals |
-| Atom sites | a row per species of each site, in order: `_atom_site_label`, `_type_symbol`, `_symmetry_multiplicity` (the size of the site's orbit), `_fract_x`, `_y`, `_z` and `_occupancy`, with `_atom_site_U_iso_or_equiv` where a species has U (`?` for those without). A site's first row carries its label; a label already used takes the first of `_2`, `_3`... that no row has |
+| Atom sites | a row per species of each site, in order: `_atom_site_label`, `_type_symbol`, `_site_symmetry_multiplicity` (the size of the site's orbit), `_fract_x`, `_y`, `_z` and `_occupancy`, with `_atom_site_U_iso_or_equiv` where a species has U (`?` for those without). A site's first row carries its label; a label already used takes the first of `_2`, `_3`... that no row has |
 | Oxidation states | where a species has one, the type symbols carry them (`Fe3+`, `O2-`), and `_atom_type_symbol` and `_atom_type_oxidation_number` list every type, at 0 for those without |
 | Numbers | the cell, coordinates, occupancies and U to 8 decimals; a coordinate that rounds to 1 or -0 as 0 |
 | Values | bare where CIF 1.1 allows, else in quotes, else a text field |
@@ -248,9 +275,9 @@ within 0.001 of a multiple of 1/24 is read as that multiple, and a site
 within the site tolerance of a special position, or a coordinate within the
 tolerance of a third, moves onto it.
 
-Evidence: the whole COD archive, 521,901 files, of which cifmi reads 519,195
+Evidence: the whole COD archive, 521,901 files, of which cifmi reads 519,211
 (§2). Each structure is written, read back, compared with the structure it
-was written from, and written again. 517,088 read back as the same
+was written from, and written again. 517,104 read back as the same
 structure, with no new diagnostic, and write again as the same text. The
 other 2,107 have repeated labels, written unique (COD 2001310's second
 `H9aA` as `H9aA_2`). 300 have operations in no setting of the table, their
@@ -344,9 +371,12 @@ involved.
   to symmetry, on their special positions or to the decimals cifmi writes,
   read as one site.
 - `overfull-site`: a site total above 1, up to 1.1, scaled to a full site.
-- `ambiguous-special-position`: partly occupied sites near a special
-  position that the file places neither on it nor off it, settled by the
-  cell's declared contents or, failing those, read by distance.
+- `ambiguous-special-position`: partly occupied sites within 0.05 Å of a
+  special position that the file says nothing of (site symmetry,
+  multiplicity, refinement flags or disorder group), settled by the cell's
+  declared contents or, failing those, read by distance.
+- `declared-special-position`: sites the file places on a special position
+  but lists off it, their images 0.05 to 0.5 Å apart, read on it.
 - `ignored-displacement`: negative or unreadable displacements, read as none.
 - `ignored-oxidation-state`: oxidation numbers that cannot be read; their
   atom types are read without one.
@@ -408,9 +438,14 @@ Settled:
 - **Split sites near special positions.** Reviewed as "always snap within
   0.05 Å, and report"; revised on the evidence of the declared formulas (§2),
   which show one partly occupied site 0.021 Å from a special position to be
-  an atom split around it. Sites are snapped where the occupancy forbids
-  separate atoms; where it allows them, the file's site symmetry order or
-  multiplicity decides, and failing those a distance of 0.015 Å, reported.
+  an atom split around it. Revised again to put the CIF dictionary first:
+  what the file says of the site (its site-symmetry order or multiplicity,
+  a special-position constraint, a negative disorder group) places it, up
+  to the collision distance, because the occupancy the file lists is the
+  one for that reading (§2). Sites are snapped where the occupancy forbids
+  separate atoms, whatever the file says. The declared formula, and then a
+  distance of 0.015 Å, settle only the sites the file says nothing of, and
+  are reported.
 - **A reading reads back as itself.** Reading the text cifmi writes of a
   reading gives that reading again (§7). The first round trip of the archive
   found two rules that did not, and both changed. A coordinate snapped to a
