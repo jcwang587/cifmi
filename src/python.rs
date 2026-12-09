@@ -353,9 +353,10 @@ impl From<crate::Structure> for Structure {
 /// structure.
 #[pyfunction]
 #[pyo3(signature = (path, *, block=None))]
-fn read_cif(path: PathBuf, block: Option<String>) -> PyResult<Structure> {
+fn read_cif(py: Python<'_>, path: PathBuf, block: Option<String>) -> PyResult<Structure> {
     let options = cif_options(block);
-    crate::read_cif(&path, &options)
+    // Reading uses no Python objects, so other Python threads can run meanwhile.
+    py.detach(|| crate::read_cif(&path, &options))
         .map(Structure::from)
         .map_err(to_py_err)
 }
@@ -363,9 +364,9 @@ fn read_cif(path: PathBuf, block: Option<String>) -> PyResult<Structure> {
 /// Read the first structure in CIF text (see `read_cif`).
 #[pyfunction]
 #[pyo3(signature = (text, *, block=None))]
-fn read_cif_str(text: &str, block: Option<String>) -> PyResult<Structure> {
+fn read_cif_str(py: Python<'_>, text: &str, block: Option<String>) -> PyResult<Structure> {
     let options = cif_options(block);
-    crate::read_cif_str(text, &options)
+    py.detach(|| crate::read_cif_str(text, &options))
         .map(Structure::from)
         .map_err(to_py_err)
 }
@@ -383,8 +384,10 @@ fn to_write(structure: &Structure) -> PyResult<crate::Structure> {
 
 /// Write a structure to a CIF file, as `write_cif_str` writes it.
 #[pyfunction]
-fn write_cif(path: PathBuf, structure: PyRef<'_, Structure>) -> PyResult<()> {
-    crate::write_cif(&path, &to_write(&structure)?).map_err(to_py_err)
+fn write_cif(py: Python<'_>, path: PathBuf, structure: PyRef<'_, Structure>) -> PyResult<()> {
+    let structure = to_write(&structure)?;
+    py.detach(|| crate::write_cif(&path, &structure))
+        .map_err(to_py_err)
 }
 
 /// A structure, read or built, as CIF 1.1 text: one data block in the core
@@ -393,8 +396,10 @@ fn write_cif(path: PathBuf, structure: PyRef<'_, Structure>) -> PyResult<()> {
 /// cannot be written as a CIF that cifmi reads raises ValueError with the
 /// reason.
 #[pyfunction]
-fn write_cif_str(structure: PyRef<'_, Structure>) -> PyResult<String> {
-    crate::write_cif_str(&to_write(&structure)?).map_err(to_py_err)
+fn write_cif_str(py: Python<'_>, structure: PyRef<'_, Structure>) -> PyResult<String> {
+    let structure = to_write(&structure)?;
+    py.detach(|| crate::write_cif_str(&structure))
+        .map_err(to_py_err)
 }
 
 #[pymodule]
