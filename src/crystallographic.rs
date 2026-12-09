@@ -1490,30 +1490,35 @@ fn collisions(
     let key = |x: [f64; 3]| {
         [0, 1, 2].map(|a| ((x[a] * bins[a] as f64).floor() as i64).rem_euclid(bins[a]))
     };
+    // The steps to a bin's neighbours on each axis, which reach each bin of
+    // an axis once where it has fewer than three.
+    let steps = bins.map(|n| match n {
+        1 => 0..=0,
+        2 => -1..=0,
+        _ => -1..=1,
+    });
     let mut cells: FxHashMap<[i64; 3], Vec<usize>> = FxHashMap::default();
     for (i, atom) in atoms.iter().enumerate() {
         cells.entry(key(atom.position)).or_default().push(i);
     }
     let mut count = 0;
     let mut example = None;
+    let mut neighbours: Vec<[i64; 3]> = Vec::with_capacity(27);
     for (cell, members) in &cells {
-        let mut neighbours: Vec<[i64; 3]> = Vec::with_capacity(27);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let n = [
+        neighbours.clear();
+        for dx in steps[0].clone() {
+            for dy in steps[1].clone() {
+                for dz in steps[2].clone() {
+                    neighbours.push([
                         (cell[0] + dx).rem_euclid(bins[0]),
                         (cell[1] + dy).rem_euclid(bins[1]),
                         (cell[2] + dz).rem_euclid(bins[2]),
-                    ];
-                    if !neighbours.contains(&n) {
-                        neighbours.push(n);
-                    }
+                    ]);
                 }
             }
         }
-        for n in neighbours {
-            let Some(others) = cells.get(&n) else {
+        for n in &neighbours {
+            let Some(others) = cells.get(n) else {
                 continue;
             };
             for &i in members {
