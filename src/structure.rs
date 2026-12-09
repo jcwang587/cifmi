@@ -224,9 +224,15 @@ pub enum DiagnosticKind {
     OverfullSite,
     /// Partly occupied sites near a special position, which could be one
     /// atom on it or an atom split around it, and which the file does not
-    /// place by site symmetry or multiplicity: read by their distance from
-    /// it.
+    /// place by site symmetry, multiplicity, refinement flags or disorder
+    /// group: settled by the cell's declared contents, else read by their
+    /// distance from it.
     AmbiguousSpecialPosition,
+    /// Sites the file places on a special position (by site symmetry,
+    /// multiplicity or a special-position constraint) but lists off it,
+    /// their images at least the special-position distance apart: read on
+    /// it.
+    DeclaredSpecialPosition,
     /// Negative or unreadable displacement parameters, read as none.
     IgnoredDisplacement,
     /// Oxidation numbers that cannot be read; their atom types are read
@@ -259,6 +265,7 @@ impl DiagnosticKind {
             DiagnosticKind::MergedSites => "merged-sites",
             DiagnosticKind::OverfullSite => "overfull-site",
             DiagnosticKind::AmbiguousSpecialPosition => "ambiguous-special-position",
+            DiagnosticKind::DeclaredSpecialPosition => "declared-special-position",
             DiagnosticKind::IgnoredDisplacement => "ignored-displacement",
             DiagnosticKind::IgnoredOxidationState => "ignored-oxidation-state",
             DiagnosticKind::MultiplicityMismatch => "multiplicity-mismatch",

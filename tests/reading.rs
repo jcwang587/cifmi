@@ -576,6 +576,34 @@ fn repeated_and_misnamed_operations_are_reported() {
 }
 
 #[test]
+fn operations_under_the_current_name_are_read_before_the_older_one() {
+    // COD 7711056 lists P -1's two operations under
+    // _space_group_symop_operation_xyz and a stray identity under
+    // _symmetry_equiv_pos_as_xyz; COD 1557221 lists one operation of its
+    // C 2/c under the older name, which is no group.
+    let current = "loop_\n_space_group_symop_operation_xyz\n'x, y, z'\n'-x, -y, -z'\n";
+    for older in [
+        "_symmetry_equiv_pos_as_xyz 'x, y, z'\n",
+        "loop_\n_symmetry_equiv_pos_as_xyz\n-x,y,-z+1/2\n",
+    ] {
+        let text = cif(
+            &format!("_space_group_name_H-M_alt 'P -1'\n{current}{older}"),
+            "Na1 Na 0.1 0.2 0.3 1\n",
+        );
+        let read = read_text(&text);
+        assert_eq!(
+            read.symmetry_source,
+            SymmetrySource::Listed {
+                tag: "_space_group_symop_operation_xyz".into()
+            }
+        );
+        assert_eq!(read.operations.len(), 2);
+        assert_eq!(read.atoms.len(), 2);
+        assert_eq!(kinds(&read), []);
+    }
+}
+
+#[test]
 fn listed_multiplicities_and_colliding_atoms_are_checked() {
     let text = "data_checks
 _cell_length_a 5
@@ -615,16 +643,27 @@ Cl1 0.14 0.2 0.3 2
 
 #[test]
 fn a_column_of_site_symmetry_orders_is_read_as_orders() {
-    // SHELXL-97 writes the site-symmetry order under the multiplicity tag:
-    // 1 for a general position, 2 for a site on the mirror of P 2/m.
-    let text = |column: &str| {
+    // SHELXL writes the site-symmetry order under the multiplicity tag, the
+    // older name or the current one: 1 for a general position, 2 for a site
+    // on the mirror of P 2/m.
+    let tagged = |tag: &str, column: &str| {
         format!(
-            "data_shelxl97\n_cell_length_a 5\n_cell_length_b 6\n_cell_length_c 7\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\nloop_\n_symmetry_equiv_pos_as_xyz\nx,y,z\n-x,y,-z\n-x,-y,-z\nx,-y,z\nloop_\n_atom_site_label\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n_atom_site_symmetry_multiplicity\n{column}"
+            "data_shelxl\n_cell_length_a 5\n_cell_length_b 6\n_cell_length_c 7\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\nloop_\n_symmetry_equiv_pos_as_xyz\nx,y,z\n-x,y,-z\n-x,-y,-z\nx,-y,z\nloop_\n_atom_site_label\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n{tag}\n{column}"
         )
     };
-    let orders = read_text(&text("Na1 0.1 0.2 0.3 1\nCl1 0.3 0 0.3 2\n"));
-    assert!(orders.diagnostics.is_empty(), "{:?}", orders.diagnostics);
-    assert_eq!(orders.atoms.len(), 6);
+    for tag in [
+        "_atom_site_symmetry_multiplicity",
+        "_atom_site_site_symmetry_multiplicity",
+    ] {
+        let orders = read_text(&tagged(tag, "Na1 0.1 0.2 0.3 1\nCl1 0.3 0 0.3 2\n"));
+        assert!(
+            orders.diagnostics.is_empty(),
+            "{tag}: {:?}",
+            orders.diagnostics
+        );
+        assert_eq!(orders.atoms.len(), 6, "{tag}");
+    }
+    let text = |column: &str| tagged("_atom_site_symmetry_multiplicity", column);
     // The same listing with multiplicities reads the same, and a column
     // that is neither is reported.
     let multiplicities = read_text(&text("Na1 0.1 0.2 0.3 4\nCl1 0.3 0 0.3 2\n"));
@@ -772,6 +811,198 @@ fn sites_near_special_positions_snap_where_the_file_says_so() {
     assert_eq!(listed(2).atoms.len(), 1);
     assert_eq!(listed(1).atoms.len(), 2);
     assert!(listed(1).diagnostics.is_empty());
+}
+
+/// [`cif`] with the column `tag` after the occupancy, its values ending the
+/// rows of `atoms`.
+fn with_column(symmetry: &str, tag: &str, atoms: &str) -> String {
+    cif(symmetry, atoms).replace(
+        "_atom_site_occupancy\n",
+        &format!("_atom_site_occupancy\n{tag}\n"),
+    )
+}
+
+#[test]
+fn the_file_places_a_site_near_a_special_position_by_its_own_word() {
+    // Na 0.024 Å off the mirror y = 0 at occupancy 0.5: one atom on the
+    // mirror, or an atom split around it. The site-symmetry multiplicity, a
+    // special-position constraint among the refinement flags and a
+    // negative disorder group (disordered about a special position) each
+    // place it, as the CIF dictionary defines them, without the distance.
+    let mirror = operations("x,y,z\nx,-y,z\n");
+    let read = |tag: &str, value: &str| {
+        read_text(&with_column(
+            &mirror,
+            tag,
+            &format!("Na1 Na 0.1 0.004 0.1 0.5 {value}\n"),
+        ))
+    };
+    for (tag, value, atoms) in [
+        ("_atom_site_site_symmetry_multiplicity", "1", 1),
+        ("_atom_site_site_symmetry_multiplicity", "2", 2),
+        ("_atom_site_refinement_flags_posn", "S", 1),
+        ("_atom_site_refinement_flags", "SDU", 1),
+        ("_atom_site_disorder_group", "-1", 2),
+    ] {
+        let read = read(tag, value);
+        assert_eq!(read.atoms.len(), atoms, "{tag} {value}");
+        assert!(
+            read.diagnostics.is_empty(),
+            "{tag} {value}: {:?}",
+            read.diagnostics
+        );
+    }
+    // A positive disorder group says nothing of it, nor do a constraint and
+    // a negative group together: the distance decides, and is reported.
+    for (tag, value) in [
+        ("_atom_site_disorder_group", "1"),
+        ("_atom_site_refinement_flags_posn", "."),
+    ] {
+        let read = read(tag, value);
+        assert_eq!(read.atoms.len(), 2, "{tag} {value}");
+        assert_eq!(kinds(&read), [DiagnosticKind::AmbiguousSpecialPosition]);
+    }
+    let both = read_text(
+        &with_column(
+            &mirror,
+            "_atom_site_refinement_flags_posn",
+            "Na1 Na 0.1 0.004 0.1 0.5 S -1\n",
+        )
+        .replace(
+            "_atom_site_refinement_flags_posn\n",
+            "_atom_site_refinement_flags_posn\n_atom_site_disorder_group\n",
+        ),
+    );
+    assert_eq!(kinds(&both), [DiagnosticKind::AmbiguousSpecialPosition]);
+    // On a site its own images already put on a special position, a
+    // constraint says nothing more, and a negative group keeps the site
+    // split, beside a constraint or not. Na on the mirror x = 0, 0.012 Å
+    // from the two-fold axis, at occupancy 0.25: two atoms on the mirror, or
+    // one on the axis.
+    let axis = operations("x,y,z\n-x,-y,z\n-x,y,z\nx,-y,z\n");
+    let flagged = |flags: &str, group: &str| {
+        read_text(
+            &with_column(
+                &axis,
+                "_atom_site_refinement_flags_posn",
+                &format!("Na1 Na 0 0.002 0.1 0.25 {flags} {group}\n"),
+            )
+            .replace(
+                "_atom_site_refinement_flags_posn\n",
+                "_atom_site_refinement_flags_posn\n_atom_site_disorder_group\n",
+            ),
+        )
+    };
+    for (flags, group) in [("S", "-1"), (".", "-1")] {
+        let read = flagged(flags, group);
+        assert_eq!(read.atoms.len(), 2, "{flags} {group}");
+        assert_eq!(kinds(&read), [], "{flags} {group}");
+    }
+    let constrained = flagged("S", ".");
+    assert_eq!(constrained.atoms.len(), 1);
+    assert_eq!(
+        kinds(&constrained),
+        [DiagnosticKind::AmbiguousSpecialPosition]
+    );
+    // At occupancy 1 the images cannot be two atoms, whatever the file says:
+    // one atom on the mirror, its listed multiplicity reported.
+    let full = read_text(&with_column(
+        &mirror,
+        "_atom_site_site_symmetry_multiplicity",
+        "Na1 Na 0.1 0.004 0.1 1 2\n",
+    ));
+    assert_eq!((full.atoms.len(), full.sites[0].position[1]), (1, 0.0));
+    assert_eq!(kinds(&full), [DiagnosticKind::MultiplicityMismatch]);
+}
+
+#[test]
+fn a_site_the_file_places_on_a_special_position_is_read_on_it_from_farther_off() {
+    // B1 of COD 7104468 has site-symmetry order 2 and a special-position
+    // constraint, its images 0.08 Å apart: one boron on the special
+    // position, as the file says, not two. Here Na is 0.06 Å off the mirror
+    // y = 0, its images 0.12 Å apart.
+    let mirror = operations("x,y,z\nx,-y,z\n");
+    for (tag, value) in [
+        ("_atom_site_site_symmetry_order", "2"),
+        ("_atom_site_site_symmetry_multiplicity", "1"),
+        ("_atom_site_refinement_flags_posn", "S"),
+    ] {
+        let read = read_text(&with_column(
+            &mirror,
+            tag,
+            &format!("Na1 Na 0.1 0.01 0.1 1 {value}\n"),
+        ));
+        assert_eq!(
+            (read.atoms.len(), read.sites[0].position[1]),
+            (1, 0.0),
+            "{tag}"
+        );
+        assert_eq!(kinds(&read), [DiagnosticKind::DeclaredSpecialPosition]);
+        assert!(
+            read.diagnostics[0]
+                .message
+                .starts_with("Na1 (0.060 Å from it): listed off the special position"),
+            "{}",
+            read.diagnostics[0].message
+        );
+    }
+    // Without the file's word they are two atoms, too close together.
+    let bare = read_text(&cif(&mirror, "Na1 Na 0.1 0.01 0.1 1\n"));
+    assert_eq!(bare.atoms.len(), 2);
+    assert_eq!(kinds(&bare), [DiagnosticKind::CollidingAtoms]);
+    // Images farther apart than the collision distance can be two atoms:
+    // the file's word does not move them, and its multiplicity is reported
+    // (Cl1, at a general position, shows the column holds multiplicities).
+    let apart = read_text(&with_column(
+        &mirror,
+        "_atom_site_site_symmetry_multiplicity",
+        "Na1 Na 0.1 0.05 0.1 1 1\nCl1 Cl 0.3 0.3 0.3 1 2\n",
+    ));
+    assert_eq!(apart.atoms.len(), 4);
+    assert_eq!(kinds(&apart), [DiagnosticKind::MultiplicityMismatch]);
+}
+
+#[test]
+fn a_site_split_around_one_special_position_on_another_is_read_as_listed() {
+    // Na 0.01 Å off the mirror x = 0 and 0.012 Å off y = 0 in P m m 2, with
+    // multiplicity 2. At occupancy 0.5 it is on the nearer mirror, split
+    // around the two-fold axis, its halves one sodium together. At
+    // occupancy 1 they would be two atoms 0.024 Å apart: one atom on the
+    // axis, its listed multiplicity reported.
+    let mm2 = operations("x,y,z\n-x,-y,z\nx,-y,z\n-x,y,z\n");
+    let read = |occupancy: &str| {
+        read_text(&with_column(
+            &mm2,
+            "_atom_site_site_symmetry_multiplicity",
+            &format!("Na1 Na 0.002 0.002 0.1 {occupancy} 2\n"),
+        ))
+    };
+    let half = read("0.5");
+    assert_eq!(
+        (half.atoms.len(), half.sites[0].position),
+        (2, [0.0, 0.002, 0.1])
+    );
+    assert!(half.diagnostics.is_empty(), "{:?}", half.diagnostics);
+    let full = read("1");
+    assert_eq!(
+        (full.atoms.len(), full.sites[0].position),
+        (1, [0.0, 0.0, 0.1])
+    );
+    assert_eq!(kinds(&full), [DiagnosticKind::MultiplicityMismatch]);
+}
+
+#[test]
+fn a_site_whose_image_rounds_onto_the_site_tolerance_is_on_its_special_position() {
+    // N3 of COD 7058429 on the mirror (x, 2x, z), listed at (-0.0984,
+    // 0.8033): its image is 1e-4 away, which rounding puts inside the site
+    // tolerance or outside it depending on how the image is computed. It is
+    // one atom on the mirror, not two 0.001 Å apart.
+    let text = "data_test\n_cell_length_a 10.3072\n_cell_length_b 10.3072\n_cell_length_c 45.528\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 120\nloop_\n_space_group_symop_operation_xyz\nx,y,z\n-x+y,y,z\nloop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\nN3 N -0.0984 0.8033 0.23505\n";
+    let read = read_text(text);
+    assert_eq!(read.atoms.len(), 1);
+    let [x, y, _] = read.sites[0].position;
+    assert!((2.0 * x + 1.0 - y).abs() < 1e-12, "{x} {y}");
+    assert_eq!(kinds(&read), []);
 }
 
 /// A 5 × 5 × 7 Å tetragonal cell with `symmetry` and the atom rows `atoms`,

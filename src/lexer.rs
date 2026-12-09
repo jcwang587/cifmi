@@ -154,7 +154,8 @@ impl<'a> Lexer<'a> {
     }
 
     /// A text field opened on the current line, whose rest is `first`; reads
-    /// on to the closing `;` and tokenizes what follows it on that line.
+    /// on to the closing `;` and tokenizes what follows it on that line, and
+    /// on the lines a value opened there runs on to.
     fn text_field(&mut self, first: &'a str) -> Result<(), Error> {
         let open = self.index;
         let mut content = String::from(first);
@@ -171,7 +172,7 @@ impl<'a> Lexer<'a> {
                 );
                 self.index = index;
                 self.tokenize(index, 1)?;
-                self.index = index + 1;
+                self.index += 1;
                 return Ok(());
             }
             content.push('\n');
@@ -490,6 +491,29 @@ mod tests {
                 "Composite:[1 [2 '3]'] {'k':v}]",
                 "Name(\"_d\")",
                 "Composite:{\"a\":1 # note\n}",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_after_a_text_field_may_span_lines() {
+        // A list or triple-quoted string opened after the closing `;` runs
+        // on to later lines, where reading carries on after it.
+        let text =
+            "#\\#CIF_2.0\ndata_x\nloop_\n_a\n_b\n_c\n;\ntext\n; [1\n2] '''one\ntwo'''\n_d 3\n";
+        assert_eq!(
+            values(text),
+            [
+                "Data(\"x\")",
+                "Loop",
+                "Name(\"_a\")",
+                "Name(\"_b\")",
+                "Name(\"_c\")",
+                "Quoted:\ntext",
+                "Composite:[1\n2]",
+                "Quoted:one\ntwo",
+                "Name(\"_d\")",
+                "Bare:3",
             ]
         );
     }

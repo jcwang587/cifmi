@@ -7,7 +7,10 @@ use crate::element::Element;
 use crate::lattice::Lattice;
 use crate::lexer::Value;
 use crate::options::CifOptions;
-use crate::sites::{moving, orbit, snap_thirds, snap_to_special_position, snap_within, Grid};
+use crate::sites::{
+    length, moving, orbit, snap_thirds, snap_to_site_symmetry, snap_to_special_position,
+    snap_within, Grid, IMAGE_TOLERANCE,
+};
 use crate::structure::{
     Atom, CellParameters, Diagnostic, DiagnosticKind, Occupant, Site, Structure, SymmetrySource,
 };
@@ -16,6 +19,7 @@ use crate::symop::SymOp;
 use crate::writer::{read_back, reads_back, written};
 use crate::Error;
 use rustc_hash::FxHashMap;
+use std::cmp::Ordering;
 use std::f64::consts::PI;
 
 const FRACT: [&str; 3] = [
@@ -389,10 +393,18 @@ struct Row {
     occupancy: f64,
     u_iso: f64,
     position: [f64; 3],
-    /// `_atom_site_symmetry_multiplicity`.
+    /// `_atom_site_site_symmetry_multiplicity`.
+    site_multiplicity: Option<usize>,
+    /// `_atom_site_symmetry_multiplicity`, the name it replaces.
     multiplicity: Option<usize>,
     /// `_atom_site_site_symmetry_order`.
     site_symmetry_order: Option<usize>,
+    /// A special-position constraint among the refinement flags (`S`): on
+    /// a special position.
+    constrained: bool,
+    /// A negative `_atom_site_disorder_group`, sites disordered about a
+    /// special position: split around one.
+    disordered: bool,
 }
 
 /// Pseudo-atoms for groups, read as their heaviest atom.
@@ -584,8 +596,12 @@ fn rows(
     let b_iso = column("_atom_site_b_iso_or_equiv");
     let u_iso = column("_atom_site_u_iso_or_equiv");
     let calc = column("_atom_site_calc_flag");
+    let site_multiplicities = column("_atom_site_site_symmetry_multiplicity");
     let multiplicities = column("_atom_site_symmetry_multiplicity");
     let orders = column("_atom_site_site_symmetry_order");
+    let position_flags = column("_atom_site_refinement_flags_posn");
+    let flags = column("_atom_site_refinement_flags");
+    let disorder_groups = column("_atom_site_disorder_group");
     if labels.is_none() && types.is_none() {
         return Err(Error::cif(
             "atom sites have neither _atom_site_label nor _atom_site_type_symbol",
@@ -677,8 +693,14 @@ fn rows(
                 .filter(|v| v.fract() == 0.0 && *v >= 1.0)
                 .map(|v| v as usize)
         };
-        let multiplicity = count(&multiplicities);
-        let site_symmetry_order = count(&orders);
+        let constrained = at(&position_flags, i)
+            .or_else(|| at(&flags, i))
+            .is_some_and(|v| v.text.contains('S'));
+        let disordered = at(&disorder_groups, i).is_some_and(|v| {
+            v.text
+                .strip_prefix('-')
+                .is_some_and(|group| !group.is_empty())
+        });
         rows.push(Row {
             label,
             element,
@@ -686,8 +708,11 @@ fn rows(
             occupancy,
             u_iso: u,
             position,
-            multiplicity,
-            site_symmetry_order,
+            site_multiplicity: count(&site_multiplicities),
+            multiplicity: count(&multiplicities),
+            site_symmetry_order: count(&orders),
+            constrained,
+            disordered,
         });
     }
 
@@ -747,13 +772,13 @@ struct Assembly {
 
 /// Cartesian length of a fractional displacement, across cell boundaries.
 fn distance(lattice: &Lattice, a: [f64; 3], b: [f64; 3]) -> f64 {
-    let m = lattice.matrix();
-    let d = [0, 1, 2].map(|i| {
-        let v = b[i] - a[i];
-        v - v.round()
-    });
-    let cart = [0, 1, 2].map(|j| d[0] * m[0][j] + d[1] * m[1][j] + d[2] * m[2][j]);
-    (cart[0] * cart[0] + cart[1] * cart[1] + cart[2] * cart[2]).sqrt()
+    length(
+        lattice,
+        [0, 1, 2].map(|i| {
+            let v = b[i] - a[i];
+            v - v.round()
+        }),
+    )
 }
 
 /// A site in the making: its first row, and the species the rows on its
@@ -851,7 +876,7 @@ fn assemble(
     // cifmi writes of them would make them. Where placing moved no site and
     // writing moves none, the sites are where their rows were compared
     // above. How a site merged away was placed stays reported.
-    let (mut merged, mut placed_before) = (Vec::new(), Vec::new());
+    let (mut merged, mut placed_before, mut far_before) = (Vec::new(), Vec::new(), Vec::new());
     let placement = loop {
         let mut placement = place(&drafts, operations, lattice, options, declared)?;
         let moved = drafts.iter().zip(&placement.sites).any(|(draft, site)| {
@@ -871,6 +896,7 @@ fn assemble(
                 drafts[k].row.label, drafts[j].row.label
             ));
             placed_before.extend(placement.open[k].take());
+            far_before.extend(placement.far[k].take());
             for occupant in std::mem::take(&mut drafts[k].occupants) {
                 joining.add(&mut drafts[j].occupants, occupant, image);
             }
@@ -911,7 +937,22 @@ fn assemble(
         listed,
         overfull,
         open,
+        far,
     } = placement;
+    let far: Vec<String> = far_before
+        .into_iter()
+        .chain(far.into_iter().flatten())
+        .collect();
+    if !far.is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::DeclaredSpecialPosition,
+            format!(
+                "{}: listed off the special position the file places them on, their images at least {} Å apart; read on it",
+                some_of(&far),
+                options.special_position_tolerance
+            ),
+        ));
+    }
     let (mut settled_by_contents, mut read_by_distance) = (Vec::new(), Vec::new());
     for (by_contents, entry) in placed_before.into_iter().chain(open.into_iter().flatten()) {
         if by_contents {
@@ -1032,6 +1073,10 @@ struct Placement {
     /// it, whether the declared contents settled it (else the distance), and
     /// the report's entry.
     open: Vec<Option<(bool, String)>>,
+    /// For each site the file places on a special position but lists off
+    /// it, its images at least the special-position distance apart, the
+    /// report's entry.
+    far: Vec<Option<String>>,
 }
 
 /// Each site placed by the rules of §6: its occupancies, scaled to a full
@@ -1046,9 +1091,13 @@ fn place(
 ) -> Result<Placement, Error> {
     // Each site's exact position (images within the site tolerance merged
     // onto their mean) with its stabilizers: the operations fixing it there,
-    // and those bringing an image within the special-position distance.
+    // to the tolerance its orbit is expanded with, and those bringing an
+    // image within the special-position distance, then within the collision
+    // distance. At the wider site tolerance, an image that rounding leaves
+    // 1e-4 away would count as the site itself while the orbit keeps it as a
+    // second atom.
     let order = operations.len();
-    let stabilizers: Vec<([f64; 3], usize, usize)> = drafts
+    let stabilizers: Vec<([f64; 3], usize, usize, usize)> = drafts
         .iter()
         .map(|draft| {
             let exact = snap_within(
@@ -1063,29 +1112,39 @@ fn place(
                     let image = op.apply(exact);
                     (0..3).all(|a| {
                         let d = image[a] - exact[a];
-                        (d - d.round()).abs() < options.site_tolerance
+                        (d - d.round()).abs() < IMAGE_TOLERANCE
                     })
                 })
                 .count()
                 .max(1);
-            let near = operations
-                .iter()
-                .filter(|op| {
-                    distance(lattice, exact, op.apply(exact)) < options.special_position_tolerance
-                })
-                .count();
-            (exact, same, near)
+            let within = |limit: f64| {
+                operations
+                    .iter()
+                    .filter(|op| distance(lattice, exact, op.apply(exact)) < limit)
+                    .count()
+            };
+            (
+                exact,
+                same,
+                within(options.special_position_tolerance),
+                within(COLLISION_DISTANCE),
+            )
         })
         .collect();
-    // SHELXL-97 and -93 write the site-symmetry order under
-    // _atom_site_symmetry_multiplicity (1 for every general position). The
-    // column is read as orders when that fits the listing better than
-    // multiplicities do; a multiplicity is then the group's order over it.
+    // SHELXL writes the site-symmetry order under the multiplicity column
+    // (1 for every general position): SHELXL-97 and -93 under
+    // _atom_site_symmetry_multiplicity, some later versions under its
+    // current name. The column is read as orders when that fits the sites
+    // whose position settles their orbit (no image within the collision
+    // distance but those fixing it) better than multiplicities do; a
+    // multiplicity is then the group's order over it.
+    let column = |row: &Row| row.site_multiplicity.or(row.multiplicity);
     let (as_multiplicities, as_orders) = drafts
         .iter()
         .zip(&stabilizers)
-        .filter_map(|(draft, (_, same, _))| {
-            draft.row.multiplicity.map(|listed| (listed, order / same))
+        .filter(|(_, (_, same, _, close))| close == same)
+        .filter_map(|(draft, (_, same, _, _))| {
+            column(draft.row).map(|listed| (listed, order / same))
         })
         .fold((0, 0), |(m, o), (listed, orbit)| {
             (
@@ -1095,7 +1154,7 @@ fn place(
         });
     let column_holds_orders = as_orders > as_multiplicities;
     let listed_multiplicity = |row: &Row| {
-        row.multiplicity.and_then(|listed| {
+        column(row).and_then(|listed| {
             if column_holds_orders {
                 order.is_multiple_of(listed).then(|| order / listed)
             } else {
@@ -1121,6 +1180,7 @@ fn place(
         total: f64,
         listed: Option<usize>,
         reading: Reading,
+        far: Option<String>,
     }
     let mut prepared = Vec::with_capacity(drafts.len());
     let mut overfull = Vec::new();
@@ -1144,44 +1204,84 @@ fn place(
         let listed = listed_multiplicity(draft.row);
 
         // Images within the site tolerance are one atom: the site moves onto
-        // their mean, so they coincide exactly.
-        // Images farther apart, within the special-position distance, are one
-        // atom on the special position too when the site's occupancy rules
-        // out separate atoms there. When it allows them, as for an atom
-        // refined split around the special position, the file's site
-        // symmetry order or multiplicity decides; failing those, the site
-        // stays open for the declared contents, then the distance.
-        let (exact, same, near) = stabilizers[k];
-        let reading = if near <= same {
-            Reading::Settled(exact)
-        } else {
-            let snapped = snap_to_special_position(
+        // their mean, so they coincide exactly. Images farther apart are
+        // placed by the file's own word on the site, as the CIF dictionary
+        // defines it: its site-symmetry order or multiplicity, wherever the
+        // subgroup of that order lies within the collision distance (images
+        // closer than that cannot be separate full atoms), then a
+        // special-position constraint among its refinement flags (on a
+        // special position) or a negative disorder group (disordered about
+        // one). No reading stands that keeps images within the
+        // special-position distance apart while they hold more than one
+        // atom: there the site is one atom on its special position. A site
+        // the file says nothing of stays open for the declared contents,
+        // then the distance.
+        let (exact, same, near, _) = stabilizers[k];
+        let snapped = (near > same).then(|| {
+            snap_to_special_position(
                 lattice,
                 operations,
                 exact,
                 options.special_position_tolerance,
-            );
-            let (orbit_apart, orbit_snapped) = (operations.len() / same, operations.len() / near);
-            let on_special = if total * (near / same) as f64 > 1.0 + OCCUPANCY_ROUNDING {
-                Some(true)
-            } else if let Some(order) = draft.row.site_symmetry_order {
-                Some(order > 1)
-            } else if listed == Some(orbit_snapped) {
-                Some(true)
-            } else if listed == Some(orbit_apart) {
-                Some(false)
-            } else {
-                None
-            };
-            match on_special {
-                Some(true) => Reading::Settled(snapped),
-                Some(false) => Reading::Settled(exact),
-                None => Reading::Open {
+            )
+        });
+        // Whether a reading with `size` operations in the site's symmetry
+        // keeps images within the special-position distance apart that hold
+        // more than one atom.
+        let crowded = |size: usize| total * near as f64 / size as f64 > 1.0 + OCCUPANCY_ROUNDING;
+        // Where the file's word puts the site, and whether the images it
+        // joins there were at least the special-position distance apart.
+        let on_site_symmetry = |wanted: &dyn Fn(usize) -> bool| {
+            snap_to_site_symmetry(lattice, operations, exact, COLLISION_DISTANCE, wanted)
+                .map(|(position, reach)| (position, reach >= options.special_position_tolerance))
+        };
+        let by_order = |wanted: usize| match wanted.cmp(&same) {
+            Ordering::Equal => Some((exact, false)),
+            Ordering::Greater => on_site_symmetry(&|size| size == wanted),
+            Ordering::Less => None,
+        };
+        // A special-position constraint on a site at a general position puts
+        // it on the special position its images within the special-position
+        // distance give, or failing those, the nearest one. With a negative
+        // disorder group as well, the two say nothing of it. A negative group
+        // keeps the site split, alone or beside a constraint that the site's
+        // own images already meet.
+        let constrained = draft.row.constrained && same == 1;
+        let by_flags = || match (constrained, draft.row.disordered, snapped) {
+            (true, false, Some(snapped)) => Some((snapped, false)),
+            (true, false, None) => on_site_symmetry(&|size| size > 1),
+            (false, true, _) if !crowded(same) => Some((exact, false)),
+            _ => None,
+        };
+        let declared = [
+            draft.row.site_symmetry_order,
+            listed.and_then(|m| order.is_multiple_of(m).then(|| order / m)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&wanted| !crowded(wanted))
+        .find_map(by_order)
+        .or_else(by_flags);
+        let (reading, far) = match (declared, snapped) {
+            (Some((position, far)), _) => (
+                Reading::Settled(position),
+                far.then(|| {
+                    format!(
+                        "{label} ({:.3} Å from it)",
+                        distance(lattice, exact, position)
+                    )
+                }),
+            ),
+            (None, Some(snapped)) if crowded(same) => (Reading::Settled(snapped), None),
+            (None, Some(snapped)) => (
+                Reading::Open {
                     exact,
                     snapped,
                     offset: distance(lattice, exact, snapped),
                 },
-            }
+                None,
+            ),
+            (None, None) => (Reading::Settled(exact), None),
         };
         prepared.push(Prepared {
             label,
@@ -1189,6 +1289,7 @@ fn place(
             total,
             listed,
             reading,
+            far,
         });
     }
 
@@ -1245,6 +1346,7 @@ fn place(
     let mut sites = Vec::with_capacity(prepared.len());
     let mut listed = Vec::with_capacity(prepared.len());
     let mut open_readings = Vec::with_capacity(prepared.len());
+    let mut far = Vec::with_capacity(prepared.len());
     let mut next_open = 0;
     for p in prepared {
         let (position, open_reading) = match p.reading {
@@ -1269,6 +1371,7 @@ fn place(
         };
         listed.push(p.listed);
         open_readings.push(open_reading);
+        far.push(p.far);
         sites.push(Site {
             label: p.label,
             position,
@@ -1280,6 +1383,7 @@ fn place(
         listed,
         overfull,
         open: open_readings,
+        far,
     })
 }
 

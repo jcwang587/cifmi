@@ -10,10 +10,12 @@ use crate::Error;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Write;
 
-/// Data names of listed operations, in the order they are looked for.
+/// Data names of listed operations, in the order they are looked for: the
+/// core dictionary's current name before the older one it replaces, which a
+/// file giving both can hold a stray or partial list under.
 const OPERATION_TAGS: [&str; 2] = [
-    "_symmetry_equiv_pos_as_xyz",
     "_space_group_symop_operation_xyz",
+    "_symmetry_equiv_pos_as_xyz",
 ];
 /// Hermann-Mauguin symbol data names, in the order they are looked for.
 const HERMANN_MAUGUIN_TAGS: [&str; 3] = [
