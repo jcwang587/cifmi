@@ -992,6 +992,161 @@ fn a_site_split_around_one_special_position_on_another_is_read_as_listed() {
 }
 
 #[test]
+fn a_reading_that_keeps_images_too_close_together_does_not_stand() {
+    // Na 0.02 Å from the mirror x = 0 and 0.019 Å from y = 0 in P m m 2,
+    // with multiplicity 2. At occupancy 0.6, on either mirror it would keep
+    // two images 0.04 Å apart that hold 1.2 atoms: one atom on the two-fold
+    // axis, its listed multiplicity reported. At occupancy 0.5 the two hold
+    // one atom: on the nearer mirror, y = 0.
+    let mm2 = operations("x,y,z\n-x,-y,z\nx,-y,z\n-x,y,z\n");
+    let read = |occupancy: &str| {
+        read_text(&with_column(
+            &mm2,
+            "_atom_site_site_symmetry_multiplicity",
+            &format!("Na1 Na 0.004 0.0032 0.1 {occupancy} 2\n"),
+        ))
+    };
+    let crowded = read("0.6");
+    assert_eq!(
+        (crowded.atoms.len(), crowded.sites[0].position),
+        (1, [0.0, 0.0, 0.1])
+    );
+    assert_eq!(kinds(&crowded), [DiagnosticKind::MultiplicityMismatch]);
+    assert!(
+        crowded.diagnostics[0]
+            .message
+            .contains("Na1 (listed 2, orbit 1)"),
+        "{}",
+        crowded.diagnostics[0].message
+    );
+    let half = read("0.5");
+    assert_eq!(
+        (half.atoms.len(), half.sites[0].position),
+        (2, [0.004, 0.0, 0.1])
+    );
+    assert!(half.diagnostics.is_empty(), "{:?}", half.diagnostics);
+}
+
+#[test]
+fn the_declared_order_is_found_past_a_nearer_special_position() {
+    // Na in P -6, 0.07 Å from the mirror z = 0 and 0.1 Å from the
+    // three-fold axis, at occupancy 0.3. The mirror moves it least, and the
+    // subgroups grown in the order the operations move it go from the
+    // mirror straight to the whole group. Order 3 puts it on the axis: two
+    // atoms 0.14 Å apart across the mirror, as the file says, not six.
+    let p6 = operations("x,y,z\n-y,x-y,z\n-x+y,-x,z\nx,y,-z\n-y,x-y,-z\n-x+y,-x,-z\n");
+    for (tag, value) in [
+        ("_atom_site_site_symmetry_order", "3"),
+        ("_atom_site_site_symmetry_multiplicity", "2"),
+    ] {
+        let read = read_text(
+            &with_column(&p6, tag, &format!("Na1 Na 0.02 0 0.01 0.3 {value}\n"))
+                .replace("_cell_length_b 6\n", "_cell_length_b 5\n")
+                .replace("_cell_angle_gamma 90\n", "_cell_angle_gamma 120\n"),
+        );
+        let [x, y, z] = read.sites[0].position;
+        assert_eq!((read.atoms.len(), x, y), (2, 0.0, 0.0), "{tag}");
+        assert!((z - 0.01).abs() < 1e-12, "{tag}: {z}");
+        assert_eq!(kinds(&read), [DiagnosticKind::DeclaredSpecialPosition]);
+        assert!(
+            read.diagnostics[0]
+                .message
+                .starts_with("Na1 (0.100 Å from it): listed off the special position"),
+            "{}",
+            read.diagnostics[0].message
+        );
+    }
+}
+
+#[test]
+fn a_special_position_that_nearer_images_give_is_not_reported_as_the_files_word() {
+    // Na in P -3, 0.03 Å from the origin, whose site symmetry is -3, as N2S
+    // of COD 4100886 lies by its point. The -3 rotoinversions move it 0.03 Å
+    // and generate the whole site symmetry, so the images within the
+    // special-position distance give the point, though the inversion moves
+    // the site 0.06 Å. It is read there with the file's word or without it,
+    // and not reported as placed there by the file.
+    let p3 = operations("x,y,z\n-y,x-y,z\n-x+y,-x,z\n-x,-y,-z\ny,-x+y,-z\nx-y,x,-z\n");
+    let hexagonal = |text: String| {
+        text.replace("_cell_length_b 6\n", "_cell_length_b 5\n")
+            .replace("_cell_angle_gamma 90\n", "_cell_angle_gamma 120\n")
+    };
+    for (tag, value) in [
+        ("_atom_site_site_symmetry_order", "6"),
+        ("_atom_site_site_symmetry_multiplicity", "1"),
+    ] {
+        let read = read_text(&hexagonal(with_column(
+            &p3,
+            tag,
+            &format!("Na1 Na 0.006 0 0 1 {value}\n"),
+        )));
+        assert_eq!(
+            (read.atoms.len(), read.sites[0].position),
+            (1, [0.0; 3]),
+            "{tag}"
+        );
+        assert_eq!(kinds(&read), [], "{tag}");
+    }
+    let bare = read_text(&hexagonal(cif(&p3, "Na1 Na 0.006 0 0 1\n")));
+    assert_eq!((bare.atoms.len(), bare.sites[0].position), (1, [0.0; 3]));
+    assert_eq!(kinds(&bare), []);
+}
+
+#[test]
+fn a_listed_site_symmetry_order_is_checked_against_the_orbit() {
+    // Na far from the two-fold axis of P 2 with order 2, which gives one
+    // atom: the orbit holds two, reported as the multiplicities a column of
+    // orders gives are. Order 3, which no site of P 2 has, gives no
+    // multiplicity and is reported as the order.
+    let axis = operations("x,y,z\n-x,y,-z\n");
+    let read = |order: &str| {
+        read_text(&with_column(
+            &axis,
+            "_atom_site_site_symmetry_order",
+            &format!("Na1 Na 0.1 0.2 0.3 1 {order}\n"),
+        ))
+    };
+    let wrong = read("2");
+    assert_eq!(wrong.atoms.len(), 2);
+    assert_eq!(kinds(&wrong), [DiagnosticKind::MultiplicityMismatch]);
+    assert!(
+        wrong.diagnostics[0]
+            .message
+            .contains("Na1 (listed 1, orbit 2)"),
+        "{}",
+        wrong.diagnostics[0].message
+    );
+    let impossible = read("3");
+    assert_eq!(impossible.atoms.len(), 2);
+    assert_eq!(kinds(&impossible), [DiagnosticKind::MultiplicityMismatch]);
+    assert!(
+        impossible.diagnostics[0]
+            .message
+            .contains("Na1 (listed order 3, orbit 2)"),
+        "{}",
+        impossible.diagnostics[0].message
+    );
+    let right = read("1");
+    assert!(right.diagnostics.is_empty(), "{:?}", right.diagnostics);
+    // A column of orders under the multiplicity's older name, as SHELXL-97
+    // writes, is checked the same way: Na1 at a general position and Na2
+    // on the axis fit it, and Na3's order 3 fits no orbit.
+    let column = read_text(&with_column(
+        &axis,
+        "_atom_site_symmetry_multiplicity",
+        "Na1 Na 0.1 0.2 0.3 1 1\nNa2 Na 0 0.6 0 1 2\nNa3 Na 0.3 0.1 0.6 1 3\n",
+    ));
+    assert_eq!(kinds(&column), [DiagnosticKind::MultiplicityMismatch]);
+    assert!(
+        column.diagnostics[0]
+            .message
+            .starts_with("Na3 (listed order 3, orbit 2):"),
+        "{}",
+        column.diagnostics[0].message
+    );
+}
+
+#[test]
 fn a_site_whose_image_rounds_onto_the_site_tolerance_is_on_its_special_position() {
     // N3 of COD 7058429 on the mirror (x, 2x, z), listed at (-0.0984,
     // 0.8033): its image is 1e-4 away, which rounding puts inside the site

@@ -238,7 +238,8 @@ pub enum DiagnosticKind {
     /// Oxidation numbers that cannot be read; their atom types are read
     /// without one and the others keep theirs.
     IgnoredOxidationState,
-    /// Listed multiplicities that differ from the orbits.
+    /// Listed multiplicities, or those that listed site-symmetry orders
+    /// give, that differ from the orbits, and listed orders that give none.
     MultiplicityMismatch,
     /// Atoms closer than 0.5 Å whose sites hold more than one atom between
     /// them.

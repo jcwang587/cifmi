@@ -8,8 +8,8 @@ use crate::lattice::Lattice;
 use crate::lexer::Value;
 use crate::options::CifOptions;
 use crate::sites::{
-    length, moving, orbit, snap_thirds, snap_to_site_symmetry, snap_to_special_position,
-    snap_within, Grid, IMAGE_TOLERANCE,
+    length, moving, orbit, site_symmetry_order, snap_thirds, snap_to_special_position, snap_within,
+    special_points, Grid,
 };
 use crate::structure::{
     Atom, CellParameters, Diagnostic, DiagnosticKind, Occupant, Site, Structure, SymmetrySource,
@@ -19,6 +19,7 @@ use crate::symop::SymOp;
 use crate::writer::{read_back, reads_back, written};
 use crate::Error;
 use rustc_hash::FxHashMap;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::f64::consts::PI;
 
@@ -766,7 +767,9 @@ struct Assembly {
     diagnostics: Vec<Diagnostic>,
     /// Pairs of atoms on top of each other (`COLLISION_DISTANCE`).
     collisions: usize,
-    /// Sites whose orbits differ from their listed multiplicity.
+    /// Sites whose orbits differ from their listed multiplicity or the one
+    /// their listed site-symmetry order gives, or whose listed order gives
+    /// none.
     multiplicity_mismatches: usize,
 }
 
@@ -970,11 +973,8 @@ fn assemble(
             site: k,
             position: image,
         }));
-        if let Some(listed) = listed {
-            if listed != size {
-                multiplicity_mismatches
-                    .push(format!("{} (listed {listed}, orbit {size})", site.label));
-            }
+        if let Some(entry) = listed.and_then(|listed| listed.mismatch(size, operations.len())) {
+            multiplicity_mismatches.push(format!("{} ({entry})", site.label));
         }
     }
     if !overfull.is_empty() {
@@ -1063,11 +1063,44 @@ fn on_one_position(
     onto
 }
 
+/// What a site's row lists of its orbit.
+#[derive(Clone, Copy)]
+enum Listed {
+    /// Its multiplicity, the number of images.
+    Multiplicity(usize),
+    /// The order of its site symmetry, the number of operations over the
+    /// multiplicity.
+    Order(usize),
+}
+
+impl Listed {
+    /// The order of site symmetry it gives among `operations` operations,
+    /// where a site can have it.
+    fn order(self, operations: usize) -> Option<usize> {
+        match self {
+            Listed::Multiplicity(m) => operations.is_multiple_of(m).then(|| operations / m),
+            Listed::Order(o) => operations.is_multiple_of(o).then_some(o),
+        }
+    }
+
+    /// How it differs from an orbit of `size` images among `operations`
+    /// operations, or `None` where it fits: the multiplicity it lists or
+    /// gives, or an order that gives none.
+    fn mismatch(self, size: usize, operations: usize) -> Option<String> {
+        let multiplicity = match self {
+            Listed::Multiplicity(m) => m,
+            Listed::Order(o) if operations.is_multiple_of(o) => operations / o,
+            Listed::Order(o) => return Some(format!("listed order {o}, orbit {size}")),
+        };
+        (multiplicity != size).then(|| format!("listed {multiplicity}, orbit {size}"))
+    }
+}
+
 /// The sites as the reading places them, and what it reports.
 struct Placement {
     sites: Vec<Site>,
-    /// Each site's listed multiplicity.
-    listed: Vec<Option<usize>>,
+    /// What each site's row lists of its orbit.
+    listed: Vec<Option<Listed>>,
     overfull: Vec<String>,
     /// For each site the file places neither on its special position nor off
     /// it, whether the declared contents settled it (else the distance), and
@@ -1106,17 +1139,7 @@ fn place(
                 draft.row.position,
                 options.site_tolerance,
             );
-            let same = operations
-                .iter()
-                .filter(|op| {
-                    let image = op.apply(exact);
-                    (0..3).all(|a| {
-                        let d = image[a] - exact[a];
-                        (d - d.round()).abs() < IMAGE_TOLERANCE
-                    })
-                })
-                .count()
-                .max(1);
+            let same = site_symmetry_order(operations, exact).max(1);
             let within = |limit: f64| {
                 operations
                     .iter()
@@ -1153,12 +1176,12 @@ fn place(
             )
         });
     let column_holds_orders = as_orders > as_multiplicities;
-    let listed_multiplicity = |row: &Row| {
-        column(row).and_then(|listed| {
+    let listed_in_column = |row: &Row| {
+        column(row).map(|listed| {
             if column_holds_orders {
-                order.is_multiple_of(listed).then(|| order / listed)
+                Listed::Order(listed)
             } else {
-                Some(listed)
+                Listed::Multiplicity(listed)
             }
         })
     };
@@ -1178,7 +1201,7 @@ fn place(
         label: String,
         occupants: Vec<Occupant>,
         total: f64,
-        listed: Option<usize>,
+        listed: Option<Listed>,
         reading: Reading,
         far: Option<String>,
     }
@@ -1201,21 +1224,21 @@ fn place(
             }
         }
         let total = total.min(1.0);
-        let listed = listed_multiplicity(draft.row);
+        let listed = listed_in_column(draft.row);
 
         // Images within the site tolerance are one atom: the site moves onto
         // their mean, so they coincide exactly. Images farther apart are
         // placed by the file's own word on the site, as the CIF dictionary
-        // defines it: its site-symmetry order or multiplicity, wherever the
-        // subgroup of that order lies within the collision distance (images
-        // closer than that cannot be separate full atoms), then a
-        // special-position constraint among its refinement flags (on a
-        // special position) or a negative disorder group (disordered about
-        // one). No reading stands that keeps images within the
-        // special-position distance apart while they hold more than one
-        // atom: there the site is one atom on its special position. A site
-        // the file says nothing of stays open for the declared contents,
-        // then the distance.
+        // defines it: its site-symmetry order or multiplicity, on the nearest
+        // point whose site symmetry has that order and whose images lie within
+        // the collision distance (images closer than that cannot be separate
+        // full atoms), then a special-position constraint among its
+        // refinement flags (on a special position) or a negative disorder
+        // group (disordered about one). No reading stands that keeps images
+        // within the special-position distance apart while they hold more
+        // than one atom: there the site is one atom on its special position.
+        // A site the file says nothing of stays open for the declared
+        // contents, then the distance.
         let (exact, same, near, _) = stabilizers[k];
         let snapped = (near > same).then(|| {
             snap_to_special_position(
@@ -1225,19 +1248,43 @@ fn place(
                 options.special_position_tolerance,
             )
         });
-        // Whether a reading with `size` operations in the site's symmetry
-        // keeps images within the special-position distance apart that hold
-        // more than one atom.
-        let crowded = |size: usize| total * near as f64 / size as f64 > 1.0 + OCCUPANCY_ROUNDING;
-        // Where the file's word puts the site, and whether the images it
-        // joins there were at least the special-position distance apart.
+        // Whether `close` images of the site within the special-position
+        // distance of where it is read, itself among them, hold more than
+        // one atom. Read where it is listed, `near` operations bring such an
+        // image, `same` of them for each. Read on another point, its orbit
+        // there tells.
+        let too_many = |close: usize| total * close as f64 > 1.0 + OCCUPANCY_ROUNDING;
+        let crowded_here = too_many(near / same);
+        let crowded = |position: [f64; 3]| {
+            too_many(
+                orbit(operations, position)
+                    .into_iter()
+                    .filter(|image| {
+                        distance(lattice, position, *image) < options.special_position_tolerance
+                    })
+                    .count(),
+            )
+        };
+        // Where the file's word puts the site: the nearest point of a special
+        // position whose order it accepts and where the site keeps no images
+        // too close together, with whether it takes images at least the
+        // special-position distance away to give that point.
+        let points = OnceCell::new();
         let on_site_symmetry = |wanted: &dyn Fn(usize) -> bool| {
-            snap_to_site_symmetry(lattice, operations, exact, COLLISION_DISTANCE, wanted)
-                .map(|(position, reach)| (position, reach >= options.special_position_tolerance))
+            points
+                .get_or_init(|| special_points(lattice, operations, exact, COLLISION_DISTANCE))
+                .iter()
+                .find(|point| wanted(point.order) && !crowded(point.position))
+                .map(|point| {
+                    (
+                        point.position,
+                        point.reach >= options.special_position_tolerance,
+                    )
+                })
         };
         let by_order = |wanted: usize| match wanted.cmp(&same) {
-            Ordering::Equal => Some((exact, false)),
-            Ordering::Greater => on_site_symmetry(&|size| size == wanted),
+            Ordering::Equal => (!crowded_here).then_some((exact, false)),
+            Ordering::Greater => on_site_symmetry(&|order| order == wanted),
             Ordering::Less => None,
         };
         // A special-position constraint on a site at a general position puts
@@ -1249,17 +1296,16 @@ fn place(
         let constrained = draft.row.constrained && same == 1;
         let by_flags = || match (constrained, draft.row.disordered, snapped) {
             (true, false, Some(snapped)) => Some((snapped, false)),
-            (true, false, None) => on_site_symmetry(&|size| size > 1),
-            (false, true, _) if !crowded(same) => Some((exact, false)),
+            (true, false, None) => on_site_symmetry(&|order| order > 1),
+            (false, true, _) if !crowded_here => Some((exact, false)),
             _ => None,
         };
         let declared = [
             draft.row.site_symmetry_order,
-            listed.and_then(|m| order.is_multiple_of(m).then(|| order / m)),
+            listed.and_then(|listed| listed.order(order)),
         ]
         .into_iter()
         .flatten()
-        .filter(|&wanted| !crowded(wanted))
         .find_map(by_order)
         .or_else(by_flags);
         let (reading, far) = match (declared, snapped) {
@@ -1272,7 +1318,7 @@ fn place(
                     )
                 }),
             ),
-            (None, Some(snapped)) if crowded(same) => (Reading::Settled(snapped), None),
+            (None, Some(snapped)) if crowded_here => (Reading::Settled(snapped), None),
             (None, Some(snapped)) => (
                 Reading::Open {
                     exact,
@@ -1287,7 +1333,7 @@ fn place(
             label,
             occupants,
             total,
-            listed,
+            listed: listed.or_else(|| draft.row.site_symmetry_order.map(Listed::Order)),
             reading,
             far,
         });
