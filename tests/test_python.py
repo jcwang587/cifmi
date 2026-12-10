@@ -1,5 +1,6 @@
 """Python API tests: the fixtures, the reading's fields and diagnostics, errors,
-and the writing, byte for byte as the Rust and Node.js tests compare it.
+the objects as values, and the writing, byte for byte as the Rust and Node.js
+tests compare it.
 
 From the repository root, ``python -m pip install -e ".[test]"`` builds the
 extension; then run ``python -m pytest tests``.
@@ -83,9 +84,22 @@ Mn1 Mn 0.1 0.2 0.3 0.4
     ]
 
 
-def test_errors_are_raised_not_papered_over(tmp_path):
-    with pytest.raises(OSError):
+def test_paths_are_strings_or_path_objects():
+    path = DATA / "cod__2003493.cif"
+    assert cifmi.read_cif(str(path)) == cifmi.read_cif(path)
+    with pytest.raises(TypeError):
+        cifmi.read_cif(42)
+
+
+def test_a_missing_file_or_folder_raises_file_not_found(tmp_path):
+    with pytest.raises(FileNotFoundError):
         cifmi.read_cif(tmp_path / "missing.cif")
+    structure = cifmi.read_cif(DATA / "cod__2003493.cif")
+    with pytest.raises(FileNotFoundError):
+        cifmi.write_cif(tmp_path / "missing" / "written.cif", structure)
+
+
+def test_errors_are_raised_not_papered_over():
     with pytest.raises(ValueError, match="no data block named"):
         cifmi.read_cif(DATA / "cod__2003493.cif", block="other")
     with pytest.raises(ValueError):
@@ -177,7 +191,7 @@ def test_a_structure_built_from_its_parts():
     # The site at the inversion centre is one atom, the other two.
     assert [atom.site for atom in built.atoms] == [0, 1, 1]
     assert built.space_group.number is None
-    assert (built.symmetry_source.kind, built.diagnostics) == ("given", [])
+    assert (built.symmetry_source.kind, built.diagnostics) == ("given", ())
     text = cifmi.write_cif_str(built)
     assert "_space_group_name_H-M_alt   'P -1'\n" in text
     assert "  M1  Fe3+  1  0.00000000  0.00000000  0.00000000  0.50000000  ?\n" in text
@@ -216,3 +230,50 @@ def test_structures_that_cannot_be_written_are_refused_with_the_reason():
             [IDENTITY],
             [cifmi.Site("Na1", (0, 0, 0), full[:1])],
         )
+
+
+def test_objects_are_values():
+    path = DATA / "cod__1100217.cif"
+    first, again = cifmi.read_cif(path), cifmi.read_cif(path)
+    assert first == again and hash(first) == hash(again)
+    assert first != cifmi.read_cif(DATA / "cod__2003493.cif")
+    assert len({first.sites[0], again.sites[0]}) == 1
+    assert first.cell != (first.cell.a, first.cell.b)
+    cell = cifmi.Cell(5, 6, 7, 90, 100, 90)
+    assert repr(cell) == "Cell(a=5.0, b=6.0, c=7.0, alpha=90.0, beta=100.0, gamma=90.0)"
+    # The repr of an object one can build builds it again.
+    for value in [cell, first.sites[0], first.sites[0].species[0], first.operations[1]]:
+        assert eval(repr(value), vars(cifmi)) == value
+    assert repr(first.diagnostics[0]).startswith("Diagnostic(kind='repeated-atom', ")
+
+
+def test_a_value_hashes_the_same_every_time():
+    nan = float("nan")
+    values = [
+        cifmi.Cell(nan, 1, 1, 90, 90, 90),
+        cifmi.Species("X1", "Fe", nan),
+        cifmi.Site("X1", (nan, 0, 0), []),
+        cifmi.Operation(((1, 0, 0), (0, 1, 0), (0, 0, 1)), (nan, 0, 0)),
+    ]
+    first = [hash(value) for value in values]
+    # Floats made between the calls take the memory the first calls' floats
+    # had, and a NaN's own hash follows its memory.
+    _floats = [float(i) for i in range(32)]
+    assert [hash(value) for value in values] == first
+    assert all(value in set(values) for value in values)
+    # 0.0 and -0.0 are equal, so values that differ only there hash alike.
+    zero = cifmi.Site("X1", (0.0, 0, 0), [])
+    minus_zero = cifmi.Site("X1", (-0.0, 0, 0), [])
+    assert zero == minus_zero and hash(zero) == hash(minus_zero)
+
+
+def test_sequences_are_tuples_built_once():
+    structure = cifmi.read_cif(DATA / "cod__2003493.cif")
+    for name in ["sites", "operations", "atoms", "diagnostics"]:
+        sequence = getattr(structure, name)
+        assert type(sequence) is tuple and getattr(structure, name) is sequence
+    site = structure.sites[0]
+    assert type(site.species) is tuple and site.species is site.species
+    assert type(site.fractional) is tuple and len(site.fractional) == 3
+    assert structure.operations[0].rotation == ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    assert structure.vectors[2] == (0.0, 0.0, structure.cell.c)

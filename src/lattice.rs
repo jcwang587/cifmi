@@ -17,6 +17,11 @@ pub struct Lattice {
 impl Lattice {
     /// Lattice from three row vectors. The vectors must be finite and span a
     /// nonzero volume; left-handed sets are accepted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when a vector is not finite or the three span no
+    /// volume.
     pub fn new(matrix: [[f64; 3]; 3]) -> Result<Self, Error> {
         if matrix.iter().flatten().any(|v| !v.is_finite()) {
             return Err(Error::invalid("lattice vectors must be finite"));
@@ -30,6 +35,12 @@ impl Lattice {
 
     /// Lattice from lengths (Å) and angles (degrees), with c along z and a in
     /// the xz plane.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when a length is not positive and finite, an angle
+    /// is not strictly between 0° and 180°, or the angles leave the vectors
+    /// spanning no volume.
     pub fn from_parameters(
         a: f64,
         b: f64,

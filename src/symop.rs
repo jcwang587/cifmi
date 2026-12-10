@@ -6,17 +6,27 @@ use crate::Error;
 /// A space-group operation x' = R x + t on fractional column vectors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SymOp {
+    /// The rotation R, by rows.
     pub rotation: [[i32; 3]; 3],
+    /// The translation t, in fractional coordinates.
     pub translation: [f64; 3],
 }
 
 impl SymOp {
+    /// The identity, `x,y,z`.
     pub const IDENTITY: SymOp = SymOp {
         rotation: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
         translation: [0.0; 3],
     };
 
     /// Parse a CIF-style operation such as `"-x+1/2, y, -z"` or `"x-y,x,z+1/6"`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `text` is not three comma-separated
+    /// components, each a sum of x, y and z with whole coefficients and of
+    /// numbers or fractions, or when its rotation is not unimodular
+    /// (determinant 1 or −1).
     pub fn parse(text: &str) -> Result<Self, Error> {
         let bad = |why: &str| Error::invalid(format!("symmetry operation {text:?}: {why}"));
         let parts: Vec<&str> = text.trim().trim_matches(['\'', '"']).split(',').collect();

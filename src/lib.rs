@@ -49,9 +49,6 @@
 //! # Ok::<(), cifmi::Error>(())
 //! ```
 
-// Validation rejects NaN by writing `!(x > 0.0)`.
-#![allow(clippy::neg_cmp_op_on_partial_ord)]
-
 mod crystallographic;
 mod document;
 mod element;
@@ -80,19 +77,79 @@ pub use symop::SymOp;
 
 use std::path::Path;
 
-/// Read the first crystal structure in a CIF file. Bytes that are not
-/// UTF-8 are read as U+FFFD.
+/// Read the first crystal structure in a CIF file, as [`read_cif_str`]
+/// reads its text. Bytes that are not UTF-8 are read as U+FFFD.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the file cannot be read, otherwise as
+/// [`read_cif_str`].
+///
+/// # Examples
+///
+/// ```no_run
+/// let structure = cifmi::read_cif("quartz.cif", &cifmi::CifOptions::default())?;
+/// println!("{:?}: {} atoms", structure.space_group.hermann_mauguin, structure.atoms.len());
+/// # Ok::<(), cifmi::Error>(())
+/// ```
 pub fn read_cif<P: AsRef<Path>>(path: P, options: &CifOptions) -> Result<Structure, Error> {
     let bytes = std::fs::read(path)?;
     read_cif_str(&String::from_utf8_lossy(&bytes), options)
 }
 
-/// Read the first crystal structure in CIF text.
+/// Read the first crystal structure in CIF text: of the data block
+/// `options.block` names, or by default of the first block that lists atom
+/// positions and yields a structure.
+///
+/// # Errors
+///
+/// [`Error::Cif`] or [`Error::Invalid`] with the reason when the text is
+/// not CIF or no data block yields a structure; of the blocks tried, the
+/// first one's reason.
+///
+/// # Examples
+///
+/// ```
+/// // Polonium, simple cubic: one atom in the cell.
+/// let text = "data_Po
+/// _cell_length_a 3.359
+/// _cell_length_b 3.359
+/// _cell_length_c 3.359
+/// _cell_angle_alpha 90
+/// _cell_angle_beta 90
+/// _cell_angle_gamma 90
+/// _space_group_name_H-M_alt 'P m -3 m'
+/// loop_
+/// _atom_site_label
+/// _atom_site_fract_x
+/// _atom_site_fract_y
+/// _atom_site_fract_z
+/// Po1 0 0 0
+/// ";
+/// let structure = cifmi::read_cif_str(text, &cifmi::CifOptions::default())?;
+/// assert_eq!(structure.operations.len(), 48);
+/// assert_eq!(structure.atoms.len(), 1);
+/// assert!(structure.diagnostics.is_empty());
+/// # Ok::<(), cifmi::Error>(())
+/// ```
 pub fn read_cif_str(text: &str, options: &CifOptions) -> Result<Structure, Error> {
     crystallographic::read(text, options)
 }
 
 /// Write a structure to a CIF file, as [`write_cif_str`] writes it.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the file cannot be written, otherwise as
+/// [`write_cif_str`].
+///
+/// # Examples
+///
+/// ```no_run
+/// let structure = cifmi::read_cif("quartz.cif", &cifmi::CifOptions::default())?;
+/// cifmi::write_cif("quartz-copy.cif", &structure)?;
+/// # Ok::<(), cifmi::Error>(())
+/// ```
 pub fn write_cif<P: AsRef<Path>>(path: P, structure: &Structure) -> Result<(), Error> {
     let text = write_cif_str(structure)?;
     std::fs::write(path, text)?;
@@ -109,6 +166,38 @@ pub fn write_cif<P: AsRef<Path>>(path: P, structure: &Structure) -> Result<(), E
 /// text; one built from its parts is read by the reading's rules. A
 /// structure that cannot be written as a CIF that cifmi reads is an error
 /// with the reason (see [`Structure::new`]).
+///
+/// # Errors
+///
+/// [`Error::Cif`] or [`Error::Invalid`] with the reason when the structure
+/// cannot be written as a CIF that cifmi reads.
+///
+/// # Examples
+///
+/// ```
+/// let text = "data_Po
+/// _cell_length_a 3.359
+/// _cell_length_b 3.359
+/// _cell_length_c 3.359
+/// _cell_angle_alpha 90
+/// _cell_angle_beta 90
+/// _cell_angle_gamma 90
+/// _space_group_name_H-M_alt 'P m -3 m'
+/// loop_
+/// _atom_site_label
+/// _atom_site_fract_x
+/// _atom_site_fract_y
+/// _atom_site_fract_z
+/// Po1 0 0 0
+/// ";
+/// let options = cifmi::CifOptions::default();
+/// let structure = cifmi::read_cif_str(text, &options)?;
+/// let written = cifmi::write_cif_str(&structure)?;
+/// let again = cifmi::read_cif_str(&written, &options)?;
+/// assert_eq!(again.sites, structure.sites);
+/// assert_eq!(cifmi::write_cif_str(&again)?, written);
+/// # Ok::<(), cifmi::Error>(())
+/// ```
 pub fn write_cif_str(structure: &Structure) -> Result<String, Error> {
     writer::write(structure)
 }

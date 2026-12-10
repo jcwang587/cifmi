@@ -19,11 +19,17 @@ export interface Atom {
 
 /** Cell edge lengths in Å and angles in degrees, as the file gives them. */
 export interface Cell {
+  /** Length of the edge a, in Å. */
   a: number
+  /** Length of the edge b, in Å. */
   b: number
+  /** Length of the edge c, in Å. */
   c: number
+  /** Angle between b and c, in degrees. */
   alpha: number
+  /** Angle between a and c, in degrees. */
   beta: number
+  /** Angle between a and b, in degrees. */
   gamma: number
 }
 
@@ -31,16 +37,23 @@ export interface Cell {
 export interface Diagnostic {
   /** A stable name, such as "setting-chosen". */
   kind: string
+  /** What was found, naming the data, rows or values involved. */
   message: string
 }
 
 /** x' = R x + t on fractional coordinates; `rotation` is row-major. */
 export interface Operation {
+  /** The rotation R, nine integers by rows. */
   rotation: Array<number>
+  /** The translation t, in fractional coordinates. */
   translation: Array<number>
 }
 
-/** Read the first structure in a CIF file, off the main thread. */
+/**
+ * Read the first structure in a CIF file, off the main thread. A file that
+ * does not exist rejects the promise with an error whose `code` is
+ * `ENOENT`.
+ */
 export declare function readCifFile(path: string, options?: ReadOptions | undefined | null): Promise<Structure>
 
 /**
@@ -64,6 +77,7 @@ export interface Site {
   label: string
   /** Fractional coordinates the site's atoms are generated from. */
   fractional: Array<number>
+  /** Species on the site, in the order the rows list them. */
   species: Array<Species>
 }
 
@@ -98,13 +112,19 @@ export interface Species {
 export interface Structure {
   /** Name of the data block, without `data_`. */
   name: string
+  /**
+   * The cell, with the symmetry of `operations`: the mean of the file's
+   * cell's images under them.
+   */
   cell: Cell
   /**
    * Cell vectors a, b, c as rows in Cartesian Å, set from `cell` with c
    * along z and a in the xz plane.
    */
   vectors: Array<Array<number>>
+  /** The space group as the file names it. */
   spaceGroup: SpaceGroup
+  /** Where `operations` came from. */
   symmetrySource: SymmetrySource
   /**
    * The asymmetric unit: the file's atom rows, those on one position (up
@@ -115,6 +135,10 @@ export interface Structure {
   operations: Array<Operation>
   /** Every atom of the unit cell. */
   atoms: Array<Atom>
+  /**
+   * What the reader found that the file left open or got wrong, in the
+   * order found.
+   */
   diagnostics: Array<Diagnostic>
 }
 
@@ -125,7 +149,12 @@ export interface Structure {
 export interface StructureParts {
   /** Name of the data block, without `data_`. */
   name: string
+  /**
+   * The cell, with the symmetry of `operations` to 1 % in a length and 1°
+   * in an angle.
+   */
   cell: Cell
+  /** The space-group operations: a group, each operation once. */
   operations: Array<Operation>
   /** Each site's label is its first species' label. */
   sites: Array<Site>
@@ -137,14 +166,25 @@ export interface StructureParts {
  * or "p1" when nothing usable was given.
  */
 export interface SymmetrySource {
+  /** "listed", "table" or "p1". */
   kind: string
+  /**
+   * The data name the operations are listed under, or the space-group
+   * name or number is given under; absent for "p1".
+   */
   tag?: string
+  /**
+   * The space-group name or number as the file gives it, for "table";
+   * absent otherwise.
+   */
   value?: string
 }
 
 /**
  * Write a structure to a CIF file off the main thread, as `writeCifStr`
- * writes it; a structure that cannot be written rejects the promise.
+ * writes it; a structure that cannot be written rejects the promise, and a
+ * folder that does not exist rejects it with an error whose `code` is
+ * `ENOENT`.
  */
 export declare function writeCifFile(path: string, structure: StructureParts): Promise<void>
 

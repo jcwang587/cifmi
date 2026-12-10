@@ -62,6 +62,42 @@ impl Structure {
     /// 0.001 of a multiple of 1/24 is read as that multiple, and a site
     /// within the site tolerance of a special position, or a coordinate near
     /// a third, moves onto it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Cif`] or [`Error::Invalid`] with the reason when the parts
+    /// break one of these rules.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cifmi::{CellParameters, Element, Occupant, Site, Structure, SymOp};
+    ///
+    /// // P -1: the identity and the inversion.
+    /// let operations = vec![SymOp::IDENTITY, SymOp::parse("-x,-y,-z")?];
+    /// let cell = CellParameters {
+    ///     a: 5.0,
+    ///     b: 6.0,
+    ///     c: 7.0,
+    ///     alpha: 80.0,
+    ///     beta: 85.0,
+    ///     gamma: 75.0,
+    /// };
+    /// let iron = Site {
+    ///     label: "Fe1".to_string(),
+    ///     position: [0.1, 0.2, 0.3],
+    ///     occupants: vec![Occupant {
+    ///         label: "Fe1".to_string(),
+    ///         element: Element::from_symbol("Fe")?,
+    ///         oxidation: 0.0,
+    ///         occupancy: 1.0,
+    ///         u_iso: 0.0,
+    ///     }],
+    /// };
+    /// let structure = Structure::new("example", cell, operations, vec![iron])?;
+    /// assert_eq!(structure.atoms.len(), 2); // the site and its inversion image
+    /// # Ok::<(), cifmi::Error>(())
+    /// ```
     pub fn new(
         name: impl Into<String>,
         cell: CellParameters,
@@ -97,11 +133,17 @@ impl Structure {
 /// Cell edge lengths in Å and angles in degrees.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CellParameters {
+    /// Length of the edge a, in Å.
     pub a: f64,
+    /// Length of the edge b, in Å.
     pub b: f64,
+    /// Length of the edge c, in Å.
     pub c: f64,
+    /// Angle between b and c, in degrees.
     pub alpha: f64,
+    /// Angle between a and c, in degrees.
     pub beta: f64,
+    /// Angle between a and b, in degrees.
     pub gamma: f64,
 }
 
@@ -118,18 +160,41 @@ pub struct SpaceGroupNames {
 
 /// Where a structure's symmetry operations came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SymmetrySource {
-    /// Listed in the file under this data name.
-    Listed { tag: String },
+    /// Listed in the file.
+    Listed {
+        /// The data name they are listed under, such as
+        /// `_space_group_symop_operation_xyz`.
+        tag: String,
+    },
     /// Looked up in a table from the space-group name or number the file
-    /// gives under this data name.
-    Table { tag: String, value: String },
+    /// gives.
+    Table {
+        /// The data name the file gives it under, such as
+        /// `_space_group_name_H-M_alt`.
+        tag: String,
+        /// The name or number as the file gives it.
+        value: String,
+    },
     /// Nothing the file gives: the identity alone (P1). A diagnostic says
     /// why.
     P1,
     /// Given with the structure's other parts, to [`Structure::new`]; not
     /// read from a file.
     Given,
+}
+
+impl SymmetrySource {
+    /// A stable name: `"listed"`, `"table"`, `"p1"` or `"given"`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            SymmetrySource::Listed { .. } => "listed",
+            SymmetrySource::Table { .. } => "table",
+            SymmetrySource::P1 => "p1",
+            SymmetrySource::Given => "given",
+        }
+    }
 }
 
 /// A site of the asymmetric unit.
@@ -150,6 +215,7 @@ pub struct Occupant {
     /// Label of the file's row this species comes from; of the first, when
     /// rows of one species merge.
     pub label: String,
+    /// The element, or deuterium.
     pub element: Element,
     /// Oxidation state from `_atom_type_oxidation_number`; 0 when absent.
     pub oxidation: f64,
@@ -172,6 +238,7 @@ pub struct Atom {
 /// reported, never fixed quietly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
+    /// What kind of finding it is.
     pub kind: DiagnosticKind,
     /// What was found, naming the data, rows or values involved.
     pub message: String,
@@ -188,6 +255,7 @@ impl Diagnostic {
 
 /// The kinds of [`Diagnostic`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DiagnosticKind {
     /// The file gives no symmetry operations, space-group name or number; it
     /// is read as P1.

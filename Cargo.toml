@@ -35,3 +35,13 @@ python = ["dep:pyo3"]
 lto = true
 codegen-units = 1
 strip = "none"
+
+[lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+# Validation rejects NaN by writing `!(x > 0.0)`.
+neg_cmp_op_on_partial_ord = "allow"
