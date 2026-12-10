@@ -2,7 +2,7 @@
 //! dictionary's current names, in the structure's own setting. The design
 //! document (§7) states every rule.
 
-use crate::crystallographic::{cell_lattice, cell_symmetry, OCCUPANCY_ROUNDING};
+use crate::crystallographic::{cell_lattice, cell_with_symmetry, OCCUPANCY_ROUNDING};
 use crate::lattice::Lattice;
 use crate::options::CifOptions;
 use crate::sites::{is_third, moving, orbit, snap_thirds, Grid};
@@ -70,7 +70,19 @@ pub(crate) fn check(
     if setting.is_none() {
         check_group(operations).map_err(Error::cif)?;
     }
-    cell_symmetry(operations, &lattice)?;
+    // The cell as written, to DECIMALS decimals, is the one read back.
+    let as_written = |value: f64| fixed(value).parse().unwrap_or(value);
+    cell_with_symmetry(
+        operations,
+        &CellParameters {
+            a: as_written(cell.a),
+            b: as_written(cell.b),
+            c: as_written(cell.c),
+            alpha: as_written(cell.alpha),
+            beta: as_written(cell.beta),
+            gamma: as_written(cell.gamma),
+        },
+    )?;
     if sites.is_empty() {
         return Err(Error::cif("no atom sites"));
     }

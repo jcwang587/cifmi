@@ -115,10 +115,7 @@ fn every_fixture_is_written_as_expected_and_reads_back_as_itself() {
     let mut written = BTreeSet::new();
     for path in fixtures {
         let name = path.file_name().unwrap().to_owned();
-        // The modulated structure is refused, so there is nothing to write.
-        let Ok(structure) = read_cif(&path, &CifOptions::default()) else {
-            continue;
-        };
+        let structure = read_cif(&path, &CifOptions::default()).unwrap();
         let text = round_trip(&structure);
         let expected = data("written").join(&name);
         if update {
@@ -332,6 +329,36 @@ fn operations_in_no_setting_are_written_without_names() {
     let read = read_text(&written);
     assert_eq!(read.space_group, Default::default());
     assert_eq!(read.atoms.len(), 2);
+}
+
+#[test]
+fn the_cell_is_checked_as_it_is_written() {
+    // Within 1 % of the symmetry of y,x,z before it is written to 8
+    // decimals and beyond it after, as the text would read.
+    let site = Site {
+        label: "Na1".into(),
+        position: [0.1, 0.2, 0.3],
+        occupants: vec![Occupant {
+            label: "Na1".into(),
+            element: Element::from_symbol("Na").unwrap(),
+            oxidation: 0.0,
+            occupancy: 1.0,
+            u_iso: 0.0,
+        }],
+    };
+    let cell = CellParameters {
+        a: 1.0000000001,
+        b: 1.0201020053005792,
+        c: 2.0,
+        alpha: 90.0,
+        beta: 90.0,
+        gamma: 90.0,
+    };
+    let operations = vec![SymOp::IDENTITY, SymOp::parse("y,x,z").unwrap()];
+    let err = Structure::new("cell", cell, operations, vec![site])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not have the symmetry"), "{err}");
 }
 
 #[test]

@@ -27,11 +27,7 @@ def atoms_by_species(structure: cifmi.Structure) -> Counter:
 
 
 @pytest.mark.parametrize("path", sorted(DATA.glob("*.cif")), ids=lambda p: p.name)
-def test_every_fixture_reads_or_refuses_with_a_reason(path):
-    if path.name == "cod__2100690.cif":
-        with pytest.raises(ValueError, match="modulated"):
-            cifmi.read_cif(path)
-        return
+def test_every_fixture_reads(path):
     structure = cifmi.read_cif(path)
     assert structure.atoms and structure.sites and structure.operations
     assert sum(atoms_by_species(structure).values()) == sum(
@@ -94,9 +90,22 @@ def test_errors_are_raised_not_papered_over(tmp_path):
         cifmi.read_cif(DATA / "cod__2003493.cif", block="other")
     with pytest.raises(ValueError):
         cifmi.read_cif_str("not a CIF\n")
-    # A modulated structure is refused rather than read as its average.
-    with pytest.raises(ValueError, match="modulated"):
-        cifmi.read_cif(DATA / "cod__2100690.cif")
+    # A placeholder type names no element.
+    placeholder = (
+        "data_x\n_cell_length_a 5\n_cell_length_b 5\n_cell_length_c 5\n"
+        "_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n"
+        "loop_\n_atom_site_label\n_atom_site_type_symbol\n"
+        "_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n"
+        "A1 X 0.1 0.2 0.3\n"
+    )
+    with pytest.raises(ValueError, match='A1: "X" names no element'):
+        cifmi.read_cif_str(placeholder)
+
+
+def test_a_modulated_structure_is_read_as_its_average():
+    structure = cifmi.read_cif(DATA / "cod__2100690.cif")
+    assert structure.atoms
+    assert "ignored-modulation" in [d.kind for d in structure.diagnostics]
 
 
 def plain(structure: cifmi.Structure) -> cifmi.Structure:
