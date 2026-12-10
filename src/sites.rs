@@ -180,19 +180,49 @@ pub(crate) fn snap_within(
     mean_of_close_images(lattice, ops, x, |d| d.iter().all(|v| v.abs() < tolerance))
 }
 
-/// The point the file's site symmetry puts `x` on. The operations, taken in
-/// order of how far they move `x` (in Å, across cell boundaries, below
-/// `limit`), generate ever larger subgroups; the first whose order `wanted`
-/// accepts places `x` at the mean of its images under it, the coordinates
-/// of `x` that are thirds kept. Returned with how far the last operation
-/// taken moved `x`; `None` when no subgroup below `limit` is wanted.
-pub(crate) fn snap_to_site_symmetry(
+/// The order of the site symmetry of `position`: how many of `ops` fix it,
+/// to the image tolerance.
+pub(crate) fn site_symmetry_order(ops: &[SymOp], position: [f64; 3]) -> usize {
+    ops.iter()
+        .filter(|op| {
+            let image = op.apply(position);
+            (0..3).all(|a| {
+                let d = image[a] - position[a];
+                (d - d.round()).abs() < IMAGE_TOLERANCE
+            })
+        })
+        .count()
+}
+
+/// A point of a special position near a site, where the file's word on the
+/// site can put it.
+pub(crate) struct SpecialPoint {
+    pub(crate) position: [f64; 3],
+    /// The order of its site symmetry.
+    pub(crate) order: usize,
+    /// How far, in Å, the site's images must reach to give the point: the
+    /// least distance such that the operations of its site symmetry that
+    /// move the site no farther generate all of it.
+    pub(crate) reach: f64,
+}
+
+/// The points of special positions that the operations moving `x` by less
+/// than `limit` Å (across cell boundaries) put it on, nearest first: for
+/// each subgroup of those operations that is the whole site symmetry of its
+/// point, the mean of the images of `x` under it, with the coordinates of
+/// `x` that are thirds kept.
+///
+/// Every subgroup is tried, not only those the operations generate in the
+/// order of how far they move `x`. In P -6, a site 0.07 Å from the mirror
+/// and 0.1 Å from the three-fold axis meets the mirror first, and the
+/// subgroups grown in that order go from the mirror straight to the whole
+/// group, past the axis.
+pub(crate) fn special_points(
     lattice: &Lattice,
     ops: &[SymOp],
     x: [f64; 3],
     limit: f64,
-    wanted: impl Fn(usize) -> bool,
-) -> Option<([f64; 3], f64)> {
+) -> Vec<SpecialPoint> {
     let mut by_distance: Vec<(f64, SymOp)> = ops
         .iter()
         .map(|op| {
@@ -203,18 +233,134 @@ pub(crate) fn snap_to_site_symmetry(
         .filter(|(length, _)| *length < limit)
         .collect();
     by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut group: Vec<SymOp> = Vec::new();
+    // The nearest operation of each rotation: the site symmetry of a point
+    // holds no two operations with one rotation, so at most 48 remain.
+    let mut near: Vec<(f64, SymOp)> = Vec::new();
     for (length, op) in by_distance {
-        if group.iter().any(|g| same_operation(g, &op)) {
-            continue;
-        }
-        group.push(op);
-        close_group(&mut group, x);
-        if wanted(group.len()) {
-            return Some((mean_over(lattice, &group, x), length));
+        if !near.iter().any(|(_, kept)| kept.rotation == op.rotation) {
+            near.push((length, op));
         }
     }
-    None
+    // Each operation kept has a rotation of its own, which finds it.
+    let by_rotation: FxHashMap<[[i32; 3]; 3], usize> = near
+        .iter()
+        .enumerate()
+        .map(|(k, (_, op))| (op.rotation, k))
+        .collect();
+    let index = |op: &SymOp| {
+        by_rotation
+            .get(&op.rotation)
+            .copied()
+            .filter(|&k| same_operation(&near[k].1, op))
+    };
+    let products: Vec<Vec<Option<usize>>> = near
+        .iter()
+        .map(|(_, a)| {
+            near.iter()
+                .map(|(_, b)| index(&toward(compose(a, b), x)))
+                .collect()
+        })
+        .collect();
+    let Some(identity) = near
+        .iter()
+        .position(|(_, op)| op.rotation == SymOp::IDENTITY.rotation)
+    else {
+        return Vec::new();
+    };
+    let trivial = 1 << identity;
+    // Every subgroup within them, as sets of their indices with operations
+    // that generate it: the cyclic ones, then each grown by one more
+    // operation, one of each of its cosets, whose operations all grow it
+    // into the same subgroup.
+    let mut subgroups: Vec<(u64, u64)> = Vec::new();
+    let add = |subgroups: &mut Vec<(u64, u64)>, known: u64, generators: u64| {
+        if let Some(group) = closure(known, generators, &products) {
+            if !subgroups.iter().any(|&(found, _)| found == group) {
+                subgroups.push((group, generators));
+            }
+        }
+    };
+    for k in 0..near.len() {
+        add(&mut subgroups, trivial, 1 << k);
+    }
+    let all: u64 = (1 << near.len()) - 1;
+    let mut grown = 0;
+    while grown < subgroups.len() {
+        let (group, generators) = subgroups[grown];
+        let mut untried = all & !group;
+        while untried != 0 {
+            let k = untried.trailing_zeros() as usize;
+            untried &= !bits(group)
+                .filter_map(|g| products[g][k])
+                .fold(1 << k, |coset, product| coset | 1 << product);
+            add(&mut subgroups, group, generators | 1 << k);
+        }
+        grown += 1;
+    }
+    let mut points: Vec<(f64, SpecialPoint)> = subgroups
+        .into_iter()
+        .filter_map(|(group, _)| {
+            let members: Vec<SymOp> = bits(group).map(|k| near[k].1).collect();
+            let position = mean_over(lattice, &members, x);
+            let order = site_symmetry_order(ops, position);
+            (order == members.len()).then(|| {
+                let offset = length(lattice, [0, 1, 2].map(|a| position[a] - x[a]));
+                // Its operations nearest first, until they generate it.
+                let mut generated = Some(trivial);
+                let mut generators = 0;
+                let reach = bits(group)
+                    .find(|&k| {
+                        generators |= 1 << k;
+                        generated =
+                            generated.and_then(|known| closure(known, generators, &products));
+                        generated == Some(group)
+                    })
+                    .map_or(0.0, |k| near[k].0);
+                (
+                    offset,
+                    SpecialPoint {
+                        position,
+                        order,
+                        reach,
+                    },
+                )
+            })
+        })
+        .collect();
+    points.sort_by(|(a, p), (b, q)| a.total_cmp(b).then(p.reach.total_cmp(&q.reach)));
+    points.into_iter().map(|(_, point)| point).collect()
+}
+
+/// The subgroup that the operations `generators` generate, grown from
+/// `known`, a subgroup of it: sets of indices into the operations whose
+/// products `products` indexes, or `None` where a product falls outside
+/// them. Each member is multiplied by each generator once: what that
+/// reaches from the identity is every product of generators.
+fn closure(known: u64, generators: u64, products: &[Vec<Option<usize>>]) -> Option<u64> {
+    let (mut members, mut unvisited) = (known, known);
+    while unvisited != 0 {
+        let a = unvisited.trailing_zeros() as usize;
+        unvisited &= unvisited - 1;
+        for g in bits(generators) {
+            let product = products[a][g]?;
+            if members >> product & 1 == 0 {
+                members |= 1 << product;
+                unvisited |= 1 << product;
+            }
+        }
+    }
+    Some(members)
+}
+
+/// The indices in the set `set`, lowest first.
+fn bits(mut set: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        (set != 0).then(|| {
+            let k = set.trailing_zeros() as usize;
+            set &= set - 1;
+            k
+        })
+    })
 }
 
 /// The length in Å of the fractional displacement `d`.
@@ -270,6 +416,15 @@ fn same_operation(a: &SymOp, b: &SymOp) -> bool {
     a.rotation == b.rotation && (0..3).all(|i| (a.translation[i] - b.translation[i]).abs() < 1e-6)
 }
 
+/// The operation `a` after `b`.
+fn compose(a: &SymOp, b: &SymOp) -> SymOp {
+    SymOp {
+        rotation: [0, 1, 2]
+            .map(|r| [0, 1, 2].map(|c| (0..3).map(|k| a.rotation[r][k] * b.rotation[k][c]).sum())),
+        translation: a.apply(b.translation),
+    }
+}
+
 /// Close `group`, operations taken toward `x`, under composition. A point's
 /// stabilizer is at most 48 strong.
 fn close_group(group: &mut Vec<SymOp>, x: [f64; 3]) {
@@ -278,18 +433,7 @@ fn close_group(group: &mut Vec<SymOp>, x: [f64; 3]) {
         size = group.len();
         for i in 0..size {
             for j in 0..size {
-                let (a, b) = (group[i], group[j]);
-                let rotation = [0, 1, 2].map(|r| {
-                    [0, 1, 2].map(|c| (0..3).map(|k| a.rotation[r][k] * b.rotation[k][c]).sum())
-                });
-                let translation = a.apply(b.translation);
-                let product = toward(
-                    SymOp {
-                        rotation,
-                        translation,
-                    },
-                    x,
-                );
+                let product = toward(compose(&group[i], &group[j]), x);
                 if !group.iter().any(|g| same_operation(g, &product)) {
                     group.push(product);
                 }
