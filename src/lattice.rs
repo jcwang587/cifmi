@@ -2,6 +2,9 @@
 
 use crate::Error;
 
+/// A volume, in Å³, no larger than this is zero, off by rounding.
+const VOLUME_ROUNDING: f64 = 1e-12;
+
 /// A crystal lattice: rows of `matrix` are the a, b, c vectors in Cartesian Å.
 ///
 /// Fractional coordinates map to Cartesian ones as `x_cart = x_frac · matrix`.
@@ -19,7 +22,7 @@ impl Lattice {
             return Err(Error::invalid("lattice vectors must be finite"));
         }
         let lattice = Lattice { matrix };
-        if !(lattice.determinant().abs() > 1e-12) {
+        if !(lattice.determinant().abs() > VOLUME_ROUNDING) {
             return Err(Error::invalid("lattice vectors must span a nonzero volume"));
         }
         Ok(lattice)

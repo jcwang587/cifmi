@@ -107,8 +107,50 @@ impl SymOp {
     }
 }
 
+/// `a` after `b`: x ↦ a(b(x)); `None` where a rotation entry overflows.
+/// Always inlined: `check_group` composes every pair of operations.
+#[inline(always)]
+pub(crate) fn compose(a: &SymOp, b: &SymOp) -> Option<SymOp> {
+    let mut rotation = [[0; 3]; 3];
+    for (i, row) in rotation.iter_mut().enumerate() {
+        for (j, value) in row.iter_mut().enumerate() {
+            *value = (0..3).try_fold(0i32, |sum, k| {
+                sum.checked_add(a.rotation[i][k].checked_mul(b.rotation[k][j])?)
+            })?;
+        }
+    }
+    Some(SymOp {
+        rotation,
+        translation: a.apply(b.translation),
+    })
+}
+
+/// Whether `a` and `b` are one operation of a space group: one rotation, and
+/// translations within `tolerance` of each other on every axis, up to
+/// lattice translations.
+pub(crate) fn same_modulo_lattice(a: &SymOp, b: &SymOp, tolerance: f64) -> bool {
+    a.rotation == b.rotation
+        && (0..3).all(|i| {
+            let d = a.translation[i] - b.translation[i];
+            (d - d.round()).abs() <= tolerance
+        })
+}
+
+/// Whether `a` and `b` are one map of positions: one rotation, and
+/// translations less than `tolerance` apart on every axis. Unlike
+/// [`same_modulo_lattice`], operations a lattice translation apart differ:
+/// they take a point to different images.
+pub(crate) fn same_map(a: &SymOp, b: &SymOp, tolerance: f64) -> bool {
+    a.rotation == b.rotation
+        && (0..3).all(|i| (a.translation[i] - b.translation[i]).abs() < tolerance)
+}
+
+/// The table of settings gives translations in whole numbers of 24ths:
+/// every space-group setting translates by multiples of 1/24.
+pub(crate) const TRANSLATION_DENOMINATOR: i32 = 24;
+
 /// Operations of a generated table: indices into `OPS`, whose translations
-/// are in 1/24ths.
+/// are in 24ths (see [`TRANSLATION_DENOMINATOR`]).
 pub(crate) fn table_operations(indices: &[u16]) -> Vec<SymOp> {
     indices
         .iter()
@@ -120,7 +162,7 @@ pub(crate) fn table_operations(indices: &[u16]) -> Vec<SymOp> {
                     [r[3] as i32, r[4] as i32, r[5] as i32],
                     [r[6] as i32, r[7] as i32, r[8] as i32],
                 ],
-                translation: t.map(|v| v as f64 / 24.0),
+                translation: t.map(|v| f64::from(v) / f64::from(TRANSLATION_DENOMINATOR)),
             }
         })
         .collect()

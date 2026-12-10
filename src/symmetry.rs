@@ -5,7 +5,9 @@
 use crate::document::Block;
 use crate::spacegroups::{Setting, OPS, SETTINGS, SETTINGS_BY_HALL, SETTINGS_BY_SYMBOL};
 use crate::structure::{Diagnostic, DiagnosticKind, SpaceGroupNames};
-use crate::symop::{table_operations, SymOp};
+use crate::symop::{
+    compose, same_modulo_lattice, table_operations, SymOp, TRANSLATION_DENOMINATOR,
+};
 use crate::Error;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Write;
@@ -40,6 +42,10 @@ const NUMBER_TAGS: [&str; 2] = ["_space_group_it_number", "_symmetry_int_tables_
 /// such as 0.3333 are, are read as that multiple: every space-group setting
 /// translates by multiples of 1/24.
 const TRANSLATION_TOLERANCE: f64 = 1e-3;
+
+/// A translation within this many 24ths of a multiple of 1/24 is that
+/// multiple, off by rounding: [`xyz`] writes it as a fraction.
+const FRACTION_ROUNDING: f64 = 1e-9;
 
 /// Where a structure's operations come from, before its atoms settle a
 /// choice the file leaves open.
@@ -255,7 +261,10 @@ fn distinct(operations: Vec<SymOp>) -> Vec<SymOp> {
 
 /// Add `op` to `operations` unless they hold it, up to lattice translations.
 fn add_distinct(operations: &mut Vec<SymOp>, op: SymOp) {
-    if !operations.iter().any(|o| same_op(o, &op)) {
+    if !operations
+        .iter()
+        .any(|o| same_modulo_lattice(o, &op, TRANSLATION_TOLERANCE))
+    {
         operations.push(op);
     }
 }
@@ -619,47 +628,27 @@ fn number_settings(n: u8) -> Vec<Candidate> {
 fn idealized(op: SymOp) -> SymOp {
     SymOp {
         rotation: op.rotation,
-        translation: op.translation.map(|t| {
-            let k = (t * 24.0).round();
-            if (t * 24.0 - k).abs() <= 24.0 * TRANSLATION_TOLERANCE {
-                k / 24.0
-            } else {
-                t
-            }
-        }),
+        translation: op
+            .translation
+            .map(|t| nearest_multiple(t).map_or(t, |k| k / f64::from(TRANSLATION_DENOMINATOR))),
     }
 }
 
-/// The same operation up to lattice translations.
-fn same_op(a: &SymOp, b: &SymOp) -> bool {
-    a.rotation == b.rotation
-        && (0..3).all(|i| {
-            let d = a.translation[i] - b.translation[i];
-            (d - d.round()).abs() <= TRANSLATION_TOLERANCE
-        })
+/// The multiple of 1/24 that `t` lies within the tolerance of, as a whole
+/// number of 24ths; `None` where it lies within the tolerance of none.
+fn nearest_multiple(t: f64) -> Option<f64> {
+    let steps = f64::from(TRANSLATION_DENOMINATOR);
+    let multiple = (t * steps).round();
+    ((t * steps - multiple).abs() <= steps * TRANSLATION_TOLERANCE).then_some(multiple)
 }
 
 /// The same operations up to order and lattice translations.
 pub(crate) fn same_group(a: &[SymOp], b: &[SymOp]) -> bool {
-    a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| same_op(x, y)))
-}
-
-/// `a` after `b`: x ↦ a(b(x)); `None` where a rotation entry overflows.
-/// Always inlined: `check_group` composes every pair of operations.
-#[inline(always)]
-fn compose(a: &SymOp, b: &SymOp) -> Option<SymOp> {
-    let mut rotation = [[0; 3]; 3];
-    for (i, row) in rotation.iter_mut().enumerate() {
-        for (j, value) in row.iter_mut().enumerate() {
-            *value = (0..3).try_fold(0i32, |sum, k| {
-                sum.checked_add(a.rotation[i][k].checked_mul(b.rotation[k][j])?)
-            })?;
-        }
-    }
-    Some(SymOp {
-        rotation,
-        translation: a.apply(b.translation),
-    })
+    a.len() == b.len()
+        && a.iter().all(|x| {
+            b.iter()
+                .any(|y| same_modulo_lattice(x, y, TRANSLATION_TOLERANCE))
+        })
 }
 
 /// Listed operations with near-1/24 translations made exact and repeats
@@ -672,7 +661,10 @@ fn checked_group(
     let mut unique: Vec<SymOp> = Vec::with_capacity(operations.len());
     let mut repeats = 0;
     for op in operations.into_iter().map(idealized) {
-        if unique.iter().any(|u| same_op(u, &op)) {
+        if unique
+            .iter()
+            .any(|u| same_modulo_lattice(u, &op, TRANSLATION_TOLERANCE))
+        {
             repeats += 1;
         } else {
             unique.push(op);
@@ -693,7 +685,10 @@ fn checked_group(
 /// not among them, is the reason they do not.
 pub(crate) fn check_group(operations: &[SymOp]) -> Result<(), String> {
     for (i, op) in operations.iter().enumerate() {
-        if operations[..i].iter().any(|other| same_op(other, op)) {
+        if operations[..i]
+            .iter()
+            .any(|other| same_modulo_lattice(other, op, TRANSLATION_TOLERANCE))
+        {
             return Err(format!("the operations give {} twice", xyz(op, ",")));
         }
     }
@@ -710,9 +705,10 @@ pub(crate) fn check_group(operations: &[SymOp]) -> Result<(), String> {
                     xyz(b, ",")
                 ));
             };
-            let listed = by_rotation
-                .get(&c.rotation)
-                .is_some_and(|ops| ops.iter().any(|op| same_op(op, &c)));
+            let listed = by_rotation.get(&c.rotation).is_some_and(|ops| {
+                ops.iter()
+                    .any(|op| same_modulo_lattice(op, &c, TRANSLATION_TOLERANCE))
+            });
             if !listed {
                 return Err(format!(
                     "the operations do not form a group: {} after {} gives {}, which is not listed",
@@ -727,16 +723,13 @@ pub(crate) fn check_group(operations: &[SymOp]) -> Result<(), String> {
 }
 
 /// An operation as the table stores it: its rotation entries and its
-/// translation in 1/24ths, from 0 to 23. `None` for a translation farther
+/// translation in 24ths, from 0 to 23. `None` for a translation farther
 /// than the tolerance from a multiple of 1/24, which no setting has.
 fn table_key(op: &SymOp) -> Option<([i32; 9], [i32; 3])> {
     let mut translation = [0; 3];
     for (k, t) in translation.iter_mut().zip(op.translation) {
-        let multiple = (t * 24.0).round();
-        if !((t * 24.0 - multiple).abs() <= 24.0 * TRANSLATION_TOLERANCE) {
-            return None;
-        }
-        *k = (multiple as i64).rem_euclid(24) as i32;
+        let multiple = nearest_multiple(t)?;
+        *k = (multiple as i64).rem_euclid(i64::from(TRANSLATION_DENOMINATOR)) as i32;
     }
     let r = op.rotation;
     let rotation = [
@@ -796,17 +789,18 @@ pub(crate) fn xyz(op: &SymOp, separator: &str) -> String {
             out.push(axis);
         }
         let t = op.translation[i];
-        let k = t * 24.0;
-        if !k.is_finite() || (k - k.round()).abs() >= 1e-9 {
+        let k = t * f64::from(TRANSLATION_DENOMINATOR);
+        if !k.is_finite() || (k - k.round()).abs() >= FRACTION_ROUNDING {
             sign(&mut out, t < 0.0);
             let _ = write!(out, "{}", t.abs());
         } else if k.round() != 0.0 {
             let n = k.round() as i64;
-            let g = gcd(n.abs(), 24);
+            let denominator = i64::from(TRANSLATION_DENOMINATOR);
+            let g = gcd(n.abs(), denominator);
             sign(&mut out, n < 0);
             let _ = write!(out, "{}", n.abs() / g);
-            if g != 24 {
-                let _ = write!(out, "/{}", 24 / g);
+            if g != denominator {
+                let _ = write!(out, "/{}", denominator / g);
             }
         }
         if out.len() == start {
