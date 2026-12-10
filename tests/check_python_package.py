@@ -101,14 +101,16 @@ def main():
             env=env,
         )
 
-        # Install metadata tooling only after runtime tests pass, so its
-        # dependencies cannot hide a missing package runtime dependency.
-        run(pip + ["install", "--no-input", "twine"], cwd=work, env=env)
+        # Install metadata and typing tooling only after runtime tests pass,
+        # so its dependencies cannot hide a missing package runtime dependency.
+        run(pip + ["install", "--no-input", "twine", "mypy"], cwd=work, env=env)
         run(
             [str(python), "-I", "-m", "twine", "check", "--strict", str(artifact)],
             cwd=work,
             env=env,
         )
+        # The type stubs describe the installed extension.
+        run([str(python), "-I", "-m", "mypy.stubtest", "cifmi"], cwd=work, env=env)
 
     print(
         json.dumps({"artifact": str(artifact), "kind": args.kind, "status": "passed"})

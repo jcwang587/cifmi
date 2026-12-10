@@ -10,10 +10,14 @@ Run development commands from the repository root.
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --features python -- -D warnings
+cargo clippy --all-targets --manifest-path node/Cargo.toml -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features python --document-private-items
 ```
 
 The `python` feature turns on the PyO3 bindings, which only maturin can
-link, so use it for `clippy` and `check` but not for `cargo test`.
+link, so use it for `clippy`, `check` and `doc` but not for `cargo test`.
+The `Rust` workflow also checks both crates with the oldest Rust they
+declare (`rust-version` in their `Cargo.toml`).
 
 The tests compare what cifmi writes with the texts in `tests/data/written`;
 [tests/README.md](tests/README.md) says how to write them anew after a
@@ -26,6 +30,14 @@ Build the extension into an activated environment, then run the suite:
 ```sh
 python -m pip install -e ".[test]"
 python -m pytest tests
+```
+
+The type stubs in `python/cifmi/_core.pyi` must match the built extension,
+which mypy's stubtest checks:
+
+```sh
+python -m pip install mypy
+python -m mypy.stubtest cifmi
 ```
 
 ### Node.js

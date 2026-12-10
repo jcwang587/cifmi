@@ -4,10 +4,11 @@ use thiserror::Error as ThisError;
 /// Errors raised while reading or writing a structure or validating its
 /// parts.
 #[derive(ThisError, Debug)]
+#[non_exhaustive]
 pub enum Error {
-    /// An input/output error occurred while reading or writing a structure
-    /// file.
-    #[error("IO error: {0}")]
+    /// A structure file could not be read or written. The message is the
+    /// I/O error's own.
+    #[error(transparent)]
     Io(#[from] io::Error),
 
     /// A structure file could not be parsed, or a structure cannot be

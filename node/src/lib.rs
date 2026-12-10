@@ -4,7 +4,7 @@
 
 use cifmi::{CellParameters, CifOptions, Element, Occupant, SymOp, SymmetrySource as Source};
 use napi::bindgen_prelude::AsyncTask;
-use napi::{Env, Task};
+use napi::{Env, JsError, Task};
 use napi_derive::napi;
 
 /// How to read a CIF; every field is optional.
@@ -19,11 +19,17 @@ pub struct ReadOptions {
 /// Cell edge lengths in Å and angles in degrees, as the file gives them.
 #[napi(object)]
 pub struct Cell {
+    /// Length of the edge a, in Å.
     pub a: f64,
+    /// Length of the edge b, in Å.
     pub b: f64,
+    /// Length of the edge c, in Å.
     pub c: f64,
+    /// Angle between b and c, in degrees.
     pub alpha: f64,
+    /// Angle between a and c, in degrees.
     pub beta: f64,
+    /// Angle between a and b, in degrees.
     pub gamma: f64,
 }
 
@@ -43,8 +49,13 @@ pub struct SpaceGroup {
 /// or "p1" when nothing usable was given.
 #[napi(object)]
 pub struct SymmetrySource {
+    /// "listed", "table" or "p1".
     pub kind: String,
+    /// The data name the operations are listed under, or the space-group
+    /// name or number is given under; absent for "p1".
     pub tag: Option<String>,
+    /// The space-group name or number as the file gives it, for "table";
+    /// absent otherwise.
     pub value: Option<String>,
 }
 
@@ -71,13 +82,16 @@ pub struct Site {
     pub label: String,
     /// Fractional coordinates the site's atoms are generated from.
     pub fractional: Vec<f64>,
+    /// Species on the site, in the order the rows list them.
     pub species: Vec<Species>,
 }
 
 /// x' = R x + t on fractional coordinates; `rotation` is row-major.
 #[napi(object)]
 pub struct Operation {
+    /// The rotation R, nine integers by rows.
     pub rotation: Vec<f64>,
+    /// The translation t, in fractional coordinates.
     pub translation: Vec<f64>,
 }
 
@@ -95,6 +109,7 @@ pub struct Atom {
 pub struct Diagnostic {
     /// A stable name, such as "setting-chosen".
     pub kind: String,
+    /// What was found, naming the data, rows or values involved.
     pub message: String,
 }
 
@@ -103,11 +118,15 @@ pub struct Diagnostic {
 pub struct Structure {
     /// Name of the data block, without `data_`.
     pub name: String,
+    /// The cell, with the symmetry of `operations`: the mean of the file's
+    /// cell's images under them.
     pub cell: Cell,
     /// Cell vectors a, b, c as rows in Cartesian Å, set from `cell` with c
     /// along z and a in the xz plane.
     pub vectors: Vec<Vec<f64>>,
+    /// The space group as the file names it.
     pub space_group: SpaceGroup,
+    /// Where `operations` came from.
     pub symmetry_source: SymmetrySource,
     /// The asymmetric unit: the file's atom rows, those on one position (up
     /// to symmetry) merged into one site.
@@ -116,16 +135,18 @@ pub struct Structure {
     pub operations: Vec<Operation>,
     /// Every atom of the unit cell.
     pub atoms: Vec<Atom>,
+    /// What the reader found that the file left open or got wrong, in the
+    /// order found.
     pub diagnostics: Vec<Diagnostic>,
 }
 
 impl From<cifmi::Structure> for Structure {
     fn from(s: cifmi::Structure) -> Self {
-        let (kind, tag, value) = match s.symmetry_source {
-            Source::Listed { tag } => ("listed", Some(tag), None),
-            Source::Table { tag, value } => ("table", Some(tag), Some(value)),
-            Source::P1 => ("p1", None, None),
-            Source::Given => ("given", None, None),
+        let kind = s.symmetry_source.code().to_string();
+        let (tag, value) = match s.symmetry_source {
+            Source::Listed { tag } => (Some(tag), None),
+            Source::Table { tag, value } => (Some(tag), Some(value)),
+            _ => (None, None),
         };
         Structure {
             name: s.name,
@@ -143,11 +164,7 @@ impl From<cifmi::Structure> for Structure {
                 symbol: s.space_group.hermann_mauguin,
                 hall_symbol: s.space_group.hall,
             },
-            symmetry_source: SymmetrySource {
-                kind: kind.to_string(),
-                tag,
-                value,
-            },
+            symmetry_source: SymmetrySource { kind, tag, value },
             sites: s
                 .sites
                 .into_iter()
@@ -204,6 +221,20 @@ fn to_napi_error(err: cifmi::Error) -> napi::Error {
     napi::Error::from_reason(err.to_string())
 }
 
+/// The error of a file that cannot be read or written: for one that does not
+/// exist, a JavaScript error whose `code` is `ENOENT`, as Node's own file
+/// functions give. Only the main thread can make a JavaScript error, so the
+/// file tasks carry their failures there in their output.
+fn file_error(env: Env, err: cifmi::Error) -> napi::Error {
+    match err {
+        cifmi::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            let error = JsError::from(napi::Error::new("ENOENT", io.to_string()));
+            napi::Error::from(error.into_unknown(env))
+        }
+        other => to_napi_error(other),
+    }
+}
+
 fn cif_options(options: Option<ReadOptions>) -> CifOptions {
     let options = options.unwrap_or_default();
     CifOptions {
@@ -222,25 +253,30 @@ pub fn read_cif_str(text: String, options: Option<ReadOptions>) -> napi::Result<
         .map_err(to_napi_error)
 }
 
+/// The work of `readCifFile`, done off the main thread.
 pub struct ReadFile {
     path: String,
     options: CifOptions,
 }
 
 impl Task for ReadFile {
-    type Output = cifmi::Structure;
+    type Output = Result<cifmi::Structure, cifmi::Error>;
     type JsValue = Structure;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        cifmi::read_cif(&self.path, &self.options).map_err(to_napi_error)
+        Ok(cifmi::read_cif(&self.path, &self.options))
     }
 
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
-        Ok(Structure::from(output))
+    fn resolve(&mut self, env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        output
+            .map(Structure::from)
+            .map_err(|err| file_error(env, err))
     }
 }
 
-/// Read the first structure in a CIF file, off the main thread.
+/// Read the first structure in a CIF file, off the main thread. A file that
+/// does not exist rejects the promise with an error whose `code` is
+/// `ENOENT`.
 #[napi(ts_return_type = "Promise<Structure>")]
 pub fn read_cif_file(
     path: String,
@@ -258,7 +294,10 @@ pub fn read_cif_file(
 pub struct StructureParts {
     /// Name of the data block, without `data_`.
     pub name: String,
+    /// The cell, with the symmetry of `operations` to 1 % in a length and 1°
+    /// in an angle.
     pub cell: Cell,
+    /// The space-group operations: a group, each operation once.
     pub operations: Vec<Operation>,
     /// Each site's label is its first species' label.
     pub sites: Vec<Site>,
@@ -349,28 +388,31 @@ pub fn write_cif_str(structure: StructureParts) -> napi::Result<String> {
     cifmi::write_cif_str(&self::structure(&structure)?).map_err(to_napi_error)
 }
 
+/// The work of `writeCifFile`, done off the main thread.
 pub struct WriteFile {
     path: String,
     structure: StructureParts,
 }
 
 impl Task for WriteFile {
-    type Output = ();
+    type Output = Result<(), cifmi::Error>;
     type JsValue = ();
 
     /// Checks the parts and writes them, off the main thread.
     fn compute(&mut self) -> napi::Result<Self::Output> {
         let structure = self::structure(&self.structure)?;
-        cifmi::write_cif(&self.path, &structure).map_err(to_napi_error)
+        Ok(cifmi::write_cif(&self.path, &structure))
     }
 
-    fn resolve(&mut self, _env: Env, _output: Self::Output) -> napi::Result<Self::JsValue> {
-        Ok(())
+    fn resolve(&mut self, env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        output.map_err(|err| file_error(env, err))
     }
 }
 
 /// Write a structure to a CIF file off the main thread, as `writeCifStr`
-/// writes it; a structure that cannot be written rejects the promise.
+/// writes it; a structure that cannot be written rejects the promise, and a
+/// folder that does not exist rejects it with an error whose `code` is
+/// `ENOENT`.
 #[napi(ts_return_type = "Promise<void>")]
 pub fn write_cif_file(path: String, structure: StructureParts) -> AsyncTask<WriteFile> {
     AsyncTask::new(WriteFile { path, structure })

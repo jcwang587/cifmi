@@ -22,3 +22,6 @@ napi-build = "2"
 lto = true
 codegen-units = 1
 strip = "none"
+
+[lints.rust]
+missing_docs = "warn"

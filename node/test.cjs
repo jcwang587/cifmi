@@ -90,14 +90,14 @@ assert.throws(changed((c) => { c.name = 'Cs Cl' }), /cannot be a data block code
   assert.equal(yttrium.length, 16)
   assert.deepEqual(y2ru2o7.diagnostics.map((d) => d.kind), ['setting-chosen'])
   assert.match(y2ru2o7.diagnostics[0].message, /F d -3 m:2 is read/)
-  await assert.rejects(cifmi.readCifFile(path.join(fixtures, 'missing.cif')), /IO error/)
+  await assert.rejects(cifmi.readCifFile(path.join(fixtures, 'missing.cif')), { name: 'Error', code: 'ENOENT' })
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cifmi-'))
   try {
     const target = path.join(directory, 'written.cif')
     assert.equal(await cifmi.writeCifFile(target, y2ru2o7), undefined)
     assert.equal(fs.readFileSync(target, 'latin1'), cifmi.writeCifStr(y2ru2o7))
     assert.equal((await cifmi.readCifFile(target)).atoms.length, 88)
-    await assert.rejects(cifmi.writeCifFile(path.join(directory, 'missing', 'x.cif'), y2ru2o7), /IO error/)
+    await assert.rejects(cifmi.writeCifFile(path.join(directory, 'missing', 'x.cif'), y2ru2o7), { name: 'Error', code: 'ENOENT' })
     // What cannot be written rejects the promise, as a file that cannot be read does.
     const unnamed = { ...y2ru2o7, name: '' }
     await assert.rejects(cifmi.writeCifFile(target, unnamed), /cannot be a data block code: it is empty/)

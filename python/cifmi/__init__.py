@@ -19,6 +19,9 @@ position merged), the symmetry ``operations`` and every atom of the unit cell
 displacements U in Å², occupancies as site fractions. A structure can also be
 built from its parts, ``Structure(name, cell, operations, sites)``, with
 :class:`Cell`, :class:`Operation`, :class:`Site` and :class:`Species`.
+
+The objects are read-only values, as frozen dataclasses are: they compare and
+hash by their fields, and their sequences are tuples.
 """
 
 from cifmi._core import (

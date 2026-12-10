@@ -25,6 +25,10 @@ impl Element {
     pub const D: Element = Element(DEUTERIUM);
 
     /// Element with atomic number `z` (1..=118).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `z` is outside 1..=118.
     pub fn from_z(z: u8) -> Result<Self, Error> {
         if (1..=118).contains(&z) {
             Ok(Element(z))
@@ -36,6 +40,11 @@ impl Element {
     }
 
     /// Element from an exact, case-sensitive symbol such as `"Fe"` or `"D"`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `symbol` is neither an element's symbol nor
+    /// `"D"`.
     pub fn from_symbol(symbol: &str) -> Result<Self, Error> {
         if symbol == "D" {
             return Ok(Element::D);
@@ -69,6 +78,12 @@ impl Element {
 /// Parse a species label: an element symbol with an optional oxidation state,
 /// such as `"Fe"`, `"Fe3+"`, `"O2-"`, `"Na+"` or `"Fe+3"`. Returns the element
 /// and the signed charge (0 when absent).
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the label does not start with an element symbol
+/// (see [`Element::from_symbol`]), or what follows the symbol is not a
+/// charge written as digits and a sign.
 pub fn parse_species(label: &str) -> Result<(Element, i8), Error> {
     let label = label.trim();
     let split = label
