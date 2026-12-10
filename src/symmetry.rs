@@ -23,6 +23,16 @@ const HERMANN_MAUGUIN_TAGS: [&str; 3] = [
     "_space_group_name_h-m_alt",
     "_space_group_name_h-m_full",
 ];
+/// The superspace operations of a modulated structure (msCIF),
+/// `x1+1/2,x2,x3,x4`: their first three components are the operations of
+/// its basic space group, which places the average structure.
+const SUPERSPACE_OPERATION_TAG: &str = "_space_group_symop_ssg_operation_algebraic";
+/// A modulated structure's superspace-group symbol, `Cmca(00g)s00`.
+const SUPERSPACE_NAME_TAG: &str = "_space_group_ssg_name";
+/// The operations of a magnetic structure (magCIF), `x,y,z,+1` with time
+/// reversal last, and the centrings each is combined with.
+const MAGNETIC_OPERATION_TAG: &str = "_space_group_symop_magn_operation_xyz";
+const MAGNETIC_CENTRING_TAG: &str = "_space_group_symop_magn_centering_xyz";
 const HALL_TAGS: [&str; 2] = ["_space_group_name_hall", "_symmetry_space_group_name_hall"];
 const NUMBER_TAGS: [&str; 2] = ["_space_group_it_number", "_symmetry_int_tables_number"];
 
@@ -68,21 +78,9 @@ impl Candidate {
             explicit,
         }
     }
-
-    /// Origin choice or axes: `"1"`, `"2"`, `"H"`, `"R"`, or `""`.
-    pub(crate) fn extension(&self) -> &'static str {
-        extension(self.setting.name)
-    }
-
-    /// The unique axis of a monoclinic setting, 0, 1 or 2 for a, b or c.
-    pub(crate) fn unique_axis(&self) -> Option<usize> {
-        (3..=15)
-            .contains(&self.setting.number)
-            .then(|| unique_axis(self.setting.name))
-            .flatten()
-    }
 }
 
+/// A setting's origin choice or axes: `"1"`, `"2"`, `"H"`, `"R"`, or `""`.
 fn extension(name: &str) -> &str {
     name.rsplit_once(':').map_or("", |(_, e)| e)
 }
@@ -131,26 +129,62 @@ fn table_number(text: &str) -> Option<u8> {
     (v.fract() == 0.0 && (1.0..=230.0).contains(&v)).then_some(v as u8)
 }
 
-/// Where the block's operations come from. Listed operations that cannot
-/// be read are an error.
+/// Where the block's operations come from: the operations it lists, else
+/// the spatial parts of its superspace or magnetic operations, else its
+/// space-group names. Listed operations that cannot be read are an error.
+/// Where the cell does not have the symmetry of the listed operations
+/// (`fits`) but has that of a setting the names admit, as an R group's other
+/// axes can, the names are read.
 pub(crate) fn resolve(
     block: &Block<'_>,
+    fits: impl Fn(&[SymOp]) -> bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Source, Error> {
-    for tag in OPERATION_TAGS {
+    for tag in OPERATION_TAGS
+        .into_iter()
+        .chain([SUPERSPACE_OPERATION_TAG, MAGNETIC_OPERATION_TAG])
+    {
         let Some(column) = block.column(tag) else {
             continue;
         };
-        let parsed: Result<Vec<SymOp>, Error> = column
-            .iter()
-            .filter(|v| !v.is_placeholder())
-            .map(|v| SymOp::parse(&v.text))
-            .collect();
+        let read = |parse: fn(&str) -> Result<SymOp, Error>| -> Result<Vec<SymOp>, Error> {
+            column
+                .iter()
+                .filter(|v| !v.is_placeholder())
+                .map(|v| parse(&v.text))
+                .collect()
+        };
+        let parsed = match tag {
+            SUPERSPACE_OPERATION_TAG => read(spatial_operation).map(distinct),
+            MAGNETIC_OPERATION_TAG => {
+                read(spatial_operation).and_then(|operations| centred(block, operations))
+            }
+            _ => read(SymOp::parse),
+        };
         match parsed {
             Ok(operations) if operations.is_empty() => {}
             Ok(operations) => {
                 let operations = checked_group(operations, tag, diagnostics)?;
-                if let Ok(Some(named)) = named(block) {
+                let named = named(block).ok().flatten();
+                if !fits(&operations) {
+                    let fitting =
+                        named.filter(|n| n.candidates.iter().any(|c| fits(&c.operations)));
+                    if let Some(named) = fitting {
+                        diagnostics.push(Diagnostic::new(
+                            DiagnosticKind::SpaceGroupMismatch,
+                            format!(
+                                "the cell does not have the symmetry of the operations under {tag} but has that of {} {:?}, which is read",
+                                named.tag, named.value
+                            ),
+                        ));
+                        diagnostics.extend(named.notes);
+                        return Ok(Source::Named {
+                            tag: named.tag,
+                            value: named.value,
+                            candidates: named.candidates,
+                        });
+                    }
+                } else if let Some(named) = named {
                     if !named
                         .candidates
                         .iter()
@@ -183,6 +217,82 @@ pub(crate) fn resolve(
     }
 }
 
+/// The operation on atom positions of a superspace or magnetic operation:
+/// its first three components, in which a superspace operation's x1, x2 and
+/// x3 are x, y and z (`x1+1/2,-x2,x3,-x4` is `x+1/2,-y,z`) and a magnetic
+/// operation's time reversal is left out (`-x,y,-z,-1` is `-x,y,-z`).
+fn spatial_operation(text: &str) -> Result<SymOp, Error> {
+    let components: Vec<&str> = text.trim().trim_matches(['\'', '"']).split(',').collect();
+    if components.len() < 4 {
+        return Err(Error::invalid(format!(
+            "operation {text:?}: expected more than three components"
+        )));
+    }
+    let spatial = components[..3]
+        .join(",")
+        .to_ascii_lowercase()
+        .replace("x1", "x")
+        .replace("x2", "y")
+        .replace("x3", "z");
+    if ["x4", "x5", "x6"].iter().any(|x| spatial.contains(x)) {
+        return Err(Error::invalid(format!(
+            "operation {text:?}: its first three components depend on the modulation's dimensions"
+        )));
+    }
+    SymOp::parse(&spatial)
+}
+
+/// `operations` with repeats dropped, up to lattice translations: superspace
+/// operations that differ in the modulation's dimensions alone are one
+/// operation on positions.
+fn distinct(operations: Vec<SymOp>) -> Vec<SymOp> {
+    let mut out: Vec<SymOp> = Vec::with_capacity(operations.len());
+    for op in operations {
+        add_distinct(&mut out, op);
+    }
+    out
+}
+
+/// Add `op` to `operations` unless they hold it, up to lattice translations.
+fn add_distinct(operations: &mut Vec<SymOp>, op: SymOp) {
+    if !operations.iter().any(|o| same_op(o, &op)) {
+        operations.push(op);
+    }
+}
+
+/// A magnetic structure's operations on positions: each of its centrings
+/// after each of `operations`, distinct. Translations near a multiple of
+/// 1/24 are made exact first (see [`idealized`]), so that their rounding
+/// does not add up in the products.
+fn centred(block: &Block<'_>, operations: Vec<SymOp>) -> Result<Vec<SymOp>, Error> {
+    let centrings: Vec<SymOp> = match block.column(MAGNETIC_CENTRING_TAG) {
+        Some(column) => column
+            .iter()
+            .filter(|v| !v.is_placeholder())
+            .map(|v| spatial_operation(&v.text).map(idealized))
+            .collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
+    let operations = distinct(operations.into_iter().map(idealized).collect());
+    if centrings.is_empty() {
+        return Ok(operations);
+    }
+    let mut products = Vec::new();
+    for centring in &distinct(centrings) {
+        for op in &operations {
+            let product = compose(centring, op).ok_or_else(|| {
+                Error::invalid(format!(
+                    "{} after {} overflows a rotation entry",
+                    xyz(centring, ","),
+                    xyz(op, ",")
+                ))
+            })?;
+            add_distinct(&mut products, product);
+        }
+    }
+    Ok(products)
+}
+
 /// An error's reason without its kind.
 fn reason(err: &Error) -> String {
     match err {
@@ -205,7 +315,8 @@ struct Named {
 /// block names no space group.
 fn named(block: &Block<'_>) -> Result<Option<Named>, Error> {
     let hall = first_named(block, &HALL_TAGS);
-    let symbol = first_named(block, &HERMANN_MAUGUIN_TAGS);
+    let symbol = first_named(block, &HERMANN_MAUGUIN_TAGS)
+        .or_else(|| first_named(block, &[SUPERSPACE_NAME_TAG]));
     let number = first_named(block, &NUMBER_TAGS);
     let mut notes = Vec::new();
     let unknown = |tag: &str, text: &str| format!("{tag} {text:?} is not in the table of settings");
@@ -407,9 +518,17 @@ fn symbol_settings(symbol: &str) -> Option<Vec<u16>> {
     (!found.is_empty()).then_some(found)
 }
 
-/// The unique axis `:a`, `:b` or `:c` names, as `split_extension` gives it.
+/// The unique axis a monoclinic extension names, as `split_extension` gives
+/// it: `:a`, `:b` or `:c`, alone or with the International Tables' cell
+/// choice and sign (`:b1`, `:-c2`), which the symbol's own lattice and glide
+/// letters already give.
 fn axis_choice(choice: &str) -> Option<usize> {
-    match choice {
+    let choice = choice.strip_prefix('-').unwrap_or(choice);
+    let (axis, cell) = choice.split_at_checked(1)?;
+    if !matches!(cell, "" | "1" | "2" | "3") {
+        return None;
+    }
+    match axis {
         "A" => Some(0),
         "B" => Some(1),
         "C" => Some(2),
@@ -418,10 +537,17 @@ fn axis_choice(choice: &str) -> Option<usize> {
 }
 
 /// The settings of a monoclinic symbol on its unique axis: a short symbol
-/// (`P 21/c`) placed on `axis`, or on every axis that has it, b first; a
-/// full one (`P 1 21/c 1`) as written, when that is `axis`.
+/// (`P 21/c`, or `P21/c` without its space) placed on `axis`, or on every
+/// axis that has it, b first; a full one (`P 1 21/c 1`) as written, when
+/// that is `axis`.
 fn monoclinic_settings(symbol: &str, axis: Option<usize>) -> Option<Vec<u16>> {
-    let parts: Vec<&str> = symbol.split_whitespace().collect();
+    let parts: Vec<&str> = match symbol.split_whitespace().collect::<Vec<_>>().as_slice() {
+        &[compact] => {
+            let (lattice, element) = compact.split_at_checked(1)?;
+            vec![lattice, element]
+        }
+        parts => parts.to_vec(),
+    };
     let found: Vec<u16> = match parts.as_slice() {
         &[lattice, element] => {
             let axes: &[usize] = match &axis {
@@ -449,8 +575,15 @@ fn monoclinic_settings(symbol: &str, axis: Option<usize>) -> Option<Vec<u16>> {
     (!found.is_empty()).then_some(found)
 }
 
+/// A Hermann-Mauguin symbol and its origin choice, axes or unique axis. A
+/// superspace group's symbol gives its basic space group before the wave
+/// vector in parentheses (`Cmca(00g)s00` is `Cmca`); no space-group symbol
+/// has parentheses of its own.
 fn split_extension(symbol: &str) -> (&str, Option<String>) {
-    let symbol = symbol.trim();
+    let symbol = symbol
+        .split_once('(')
+        .map_or(symbol, |(basic, _)| basic)
+        .trim();
     let normalize = |e: &str| match e.trim().to_ascii_uppercase().as_str() {
         "S" => "1".to_string(),
         "Z" => "2".to_string(),
@@ -512,6 +645,8 @@ pub(crate) fn same_group(a: &[SymOp], b: &[SymOp]) -> bool {
 }
 
 /// `a` after `b`: x ↦ a(b(x)); `None` where a rotation entry overflows.
+/// Always inlined: `check_group` composes every pair of operations.
+#[inline(always)]
 fn compose(a: &SymOp, b: &SymOp) -> Option<SymOp> {
     let mut rotation = [[0; 3]; 3];
     for (i, row) in rotation.iter_mut().enumerate() {
@@ -655,8 +790,8 @@ pub(crate) fn xyz(op: &SymOp, separator: &str) -> String {
                 continue;
             }
             sign(&mut out, c < 0);
-            if c.abs() != 1 {
-                let _ = write!(out, "{}", c.abs());
+            if c.unsigned_abs() != 1 {
+                let _ = write!(out, "{}", c.unsigned_abs());
             }
             out.push(axis);
         }
@@ -710,7 +845,8 @@ mod tests {
     fn listed_operations_must_form_a_group() {
         let mut diagnostics = Vec::new();
         let text = "data_x\nloop_\n_space_group_symop_operation_xyz\n'x,y,z'\n'-x,-y,-z'\n'x,y,z'\n'x+0.3333,y+0.6667,z+0.6667'\n'x+0.6667,y+0.3333,z+0.3333'\n'-x+0.3333,-y+0.6667,-z+0.6667'\n'-x+0.6667,-y+0.3333,-z+0.3333'\n";
-        let Source::Listed { operations, .. } = resolve(&block(text), &mut diagnostics).unwrap()
+        let Source::Listed { operations, .. } =
+            resolve(&block(text), |_| true, &mut diagnostics).unwrap()
         else {
             panic!("listed")
         };
@@ -719,7 +855,7 @@ mod tests {
         assert_eq!(diagnostics[0].kind, DiagnosticKind::DuplicateOperation);
 
         let broken = "data_x\nloop_\n_symmetry_equiv_pos_as_xyz\nx,y,z\n-x,y+1/2,-z\nx+1/2,y,z\n";
-        let err = resolve(&block(broken), &mut Vec::new())
+        let err = resolve(&block(broken), |_| true, &mut Vec::new())
             .err()
             .unwrap()
             .to_string();
@@ -730,7 +866,7 @@ mod tests {
     fn unreadable_operations_are_an_error() {
         // A name does not stand in for operations that cannot be read.
         let text = "data_x\n_symmetry_space_group_name_H-M 'P -1'\nloop_\n_symmetry_equiv_pos_as_xyz\n'x,y'\n";
-        let err = resolve(&block(text), &mut Vec::new())
+        let err = resolve(&block(text), |_| true, &mut Vec::new())
             .err()
             .unwrap()
             .to_string();
@@ -744,7 +880,12 @@ mod tests {
     fn names_resolve_to_settings() {
         let resolve_text = |names: &str| {
             let mut diagnostics = Vec::new();
-            let source = resolve(&block(&format!("data_x\n{names}")), &mut diagnostics).unwrap();
+            let source = resolve(
+                &block(&format!("data_x\n{names}")),
+                |_| true,
+                &mut diagnostics,
+            )
+            .unwrap();
             (settings(&source), diagnostics)
         };
         assert_eq!(
@@ -771,6 +912,15 @@ mod tests {
         );
         assert_eq!(
             resolve_text("_space_group_name_H-M_alt 'C m c e'").0,
+            ["C m c a"]
+        );
+        // A superspace group's symbol gives its basic space group.
+        assert_eq!(
+            resolve_text("_space_group_ssg_name 'Cmca(00g)s00'\n_symmetry_space_group_name_H-M 'Cmca(00g)s00'").0,
+            ["C m c a"]
+        );
+        assert_eq!(
+            resolve_text("_space_group_ssg_name 'Cmca(00g)s00'").0,
             ["C m c a"]
         );
         assert_eq!(
@@ -801,9 +951,13 @@ mod tests {
     #[test]
     fn monoclinic_symbols_stand_on_their_unique_axis() {
         let resolve_text = |names: &str| {
-            resolve(&block(&format!("data_x\n{names}")), &mut Vec::new())
-                .map(|source| settings(&source))
-                .map_err(|e| e.to_string())
+            resolve(
+                &block(&format!("data_x\n{names}")),
+                |_| true,
+                &mut Vec::new(),
+            )
+            .map(|source| settings(&source))
+            .map_err(|e| e.to_string())
         };
         // A short symbol the table knows is on axis b; :a, :b and :c place
         // it, and a full symbol, on that axis.
@@ -827,6 +981,21 @@ mod tests {
             resolve_text("_symmetry_space_group_name_H-M 'P 1 21/c 1:b'").unwrap(),
             ["P 1 21/c 1"]
         );
+        // The International Tables' cell choice and sign after the axis add
+        // nothing the symbol's own letters do not give; a symbol written
+        // without its space reads as with it.
+        assert_eq!(
+            resolve_text("_symmetry_space_group_name_H-M 'C 1 2/c 1 :b1'").unwrap(),
+            ["C 1 2/c 1"]
+        );
+        assert_eq!(
+            resolve_text("_symmetry_space_group_name_H-M 'P 21/c :-b1'").unwrap(),
+            ["P 1 21/c 1"]
+        );
+        assert_eq!(
+            resolve_text("_symmetry_space_group_name_H-M 'P21/c'").unwrap(),
+            ["P 1 21/c 1"]
+        );
         // A short symbol unknown on axis b admits every axis that has it.
         assert_eq!(
             resolve_text("_symmetry_space_group_name_H-M 'P 21/b'").unwrap(),
@@ -846,6 +1015,7 @@ mod tests {
     fn unknown_names_are_errors() {
         let err = resolve(
             &block("data_x\n_symmetry_space_group_name_H-M 'Q 9'"),
+            |_| true,
             &mut Vec::new(),
         )
         .err()
@@ -869,9 +1039,12 @@ mod tests {
     #[test]
     fn operations_name_their_setting() {
         let setting = |names: &str| {
-            let Source::Named { candidates, .. } =
-                resolve(&block(&format!("data_x\n{names}")), &mut Vec::new()).unwrap()
-            else {
+            let Source::Named { candidates, .. } = resolve(
+                &block(&format!("data_x\n{names}")),
+                |_| true,
+                &mut Vec::new(),
+            )
+            .unwrap() else {
                 panic!("a named group")
             };
             setting_of(&candidates[0].operations).map(|s| (s.name, s.hall))
@@ -931,5 +1104,11 @@ mod tests {
             check_group(&[SymOp::IDENTITY, huge]),
             Err("the operations do not form a group: 50000x,y,z after 50000x,y,z overflows a rotation entry".to_string())
         );
+    }
+
+    #[test]
+    fn the_least_rotation_entry_is_written() {
+        let op = SymOp::parse("x-2147483648y,y,z").unwrap();
+        assert_eq!(xyz(&op, ","), "x-2147483648y,y,z");
     }
 }

@@ -15,7 +15,11 @@ use crate::Error;
 pub struct Structure {
     /// Name of the data block, without `data_`.
     pub name: String,
-    /// The cell as the file gives it.
+    /// The cell. Read from CIF, the cell the file gives with the symmetry of
+    /// `operations`: the mean of the cell's images under the operations (see
+    /// [`DiagnosticKind::CellSymmetryMismatch`]). Built with
+    /// [`Structure::new`], the cell as given, which may depart from that
+    /// symmetry by up to 1 % in a length and 1° in an angle.
     pub cell: CellParameters,
     /// The cell's vectors, set from `cell` with c along z and a in the xz plane.
     pub lattice: Lattice,
@@ -47,15 +51,17 @@ impl Structure {
     ///
     /// The parts must make a CIF that cifmi reads (see
     /// [`write_cif_str`](crate::write_cif_str)): `name` a data block code;
-    /// the operations a group, each once, of which the cell has the
-    /// symmetry; each site labelled as its first species, on a position of
-    /// its own up to symmetry, at finite coordinates, holding each species
-    /// once, with occupancies above 0 adding up to at most 1, U at least 0
-    /// and finite oxidation states. Anything else is an error with the
-    /// reason. The CIF is read by the reading's rules, as any file is: a
-    /// translation within 0.001 of a multiple of 1/24 is read as that
-    /// multiple, and a site within the site tolerance of a special position,
-    /// or a coordinate near a third, moves onto it.
+    /// the operations a group, each once, whose symmetry the cell has to 1 %
+    /// in a length and 1° in an angle; each site labelled as its first
+    /// species, on a position of its own up to symmetry, at finite
+    /// coordinates, holding each species once, with occupancies above 0
+    /// adding up to at most 1, U at least 0 and finite oxidation states.
+    /// Anything else is an error with the reason. The CIF is read by the
+    /// reading's rules, as any file is: a cell off the symmetry of the
+    /// operations is read as its mean under them, a translation within
+    /// 0.001 of a multiple of 1/24 is read as that multiple, and a site
+    /// within the site tolerance of a special position, or a coordinate near
+    /// a third, moves onto it.
     pub fn new(
         name: impl Into<String>,
         cell: CellParameters,
@@ -190,11 +196,16 @@ pub enum DiagnosticKind {
     /// hexagonal and rhombohedral axes); the message says which was read and
     /// why.
     SettingChosen,
-    /// Names or listed operations that disagree with each other.
+    /// Names or listed operations that disagree with each other, or listed
+    /// operations whose symmetry the cell does not have where a setting the
+    /// names admit has it, which is read.
     SpaceGroupMismatch,
     /// A cell whose lengths or angles depart from the symmetry of its
-    /// operations by less than 1 % (an angle of 90.06° under a two-fold
-    /// axis), read as given; a larger departure is an error.
+    /// operations by more than their precision (three standard
+    /// uncertainties, else the rounding of the digits given; an angle of
+    /// 90.06° under a two-fold axis), read with that symmetry: the mean of
+    /// the cell's images under the operations. A departure of more than 1 %
+    /// in a length or 1° in an angle, the established default, is an error.
     CellSymmetryMismatch,
     /// A symmetry operation listed more than once.
     DuplicateOperation,
@@ -204,29 +215,43 @@ pub enum DiagnosticKind {
     SkippedSaveFrame,
     /// A value the file leaves out, read as the CIF dictionary's default.
     DefaultValue,
-    /// Atom rows listing only placeholder coordinates, skipped.
+    /// Atom rows giving a placeholder (`?` or `.`) for a coordinate,
+    /// skipped.
     PlaceholderRow,
     /// Dummy atoms (`_atom_site_calc_flag dum`), skipped.
     DummyAtom,
-    /// Pseudo-atoms standing for groups (`Wat`, `OH`), read as one atom.
+    /// Groups read as one atom: type symbols written as the group's formula
+    /// (`OH`, `H2O`) as its first atom other than hydrogen, and `Wat`
+    /// (water) as its oxygen.
     PseudoAtom,
+    /// Type symbols or labels whose first two letters, the second a capital,
+    /// name one element and whose first letter another (`CN1`: Cn or C),
+    /// read as the first letter where the row's label or the file's formula
+    /// (`_chemical_formula_sum`) names it; otherwise they are read as the
+    /// two letters, without a report.
+    AmbiguousElement,
     /// Atom rows with zero occupancy, skipped.
     ZeroOccupancy,
-    /// Rows repeating atoms at symmetry images of earlier rows (a listing
-    /// already expanded), each atom read once.
+    /// Rows repeating an atom of their site, each atom read once: at a
+    /// symmetry image in a listing already expanded, a full atom (a site
+    /// cannot hold two), or a partly present atom, occupancy and all, where
+    /// reading it once comes nearer the cell's declared contents.
     RepeatedAtom,
     /// Sites the file lists apart that are on one position, up to symmetry,
     /// on their special positions or to the decimals cifmi writes, read as
     /// one site.
     MergedSites,
-    /// Sites whose occupancies add up to more than 1, within the tolerance,
-    /// scaled to a full site.
+    /// Sites whose occupancies add up to more than 1, scaled to a full site;
+    /// the message says which add up to more by no more than three standard
+    /// uncertainties, which the CIF dictionary allows.
     OverfullSite,
     /// Partly occupied sites near a special position, which could be one
     /// atom on it or an atom split around it, and which the file does not
     /// place by site symmetry, multiplicity, refinement flags or disorder
-    /// group: settled by the cell's declared contents, else read by their
-    /// distance from it.
+    /// group: settled by the cell's declared contents, else read on it where
+    /// their listed coordinates lie within their precision of it (three
+    /// standard uncertainties, else the rounding of the digits given) and
+    /// split around it otherwise.
     AmbiguousSpecialPosition,
     /// Sites the file places on a special position (by site symmetry,
     /// multiplicity or a special-position constraint) but lists off it,
@@ -244,6 +269,15 @@ pub enum DiagnosticKind {
     /// Atoms closer than 0.5 Å whose sites hold more than one atom between
     /// them.
     CollidingAtoms,
+    /// A modulated structure, read as its average structure: the first three
+    /// dimensions of its superspace operations, and the occupancies of atoms
+    /// present over part of the modulation (a crenel or sawtooth function)
+    /// as listed, or times the function's width where the cell's declared
+    /// contents hold that.
+    IgnoredModulation,
+    /// A magnetic structure, whose atoms are read without their magnetic
+    /// moments or the time reversal of its operations.
+    IgnoredMagnetism,
 }
 
 impl DiagnosticKind {
@@ -261,6 +295,7 @@ impl DiagnosticKind {
             DiagnosticKind::PlaceholderRow => "placeholder-row",
             DiagnosticKind::DummyAtom => "dummy-atom",
             DiagnosticKind::PseudoAtom => "pseudo-atom",
+            DiagnosticKind::AmbiguousElement => "ambiguous-element",
             DiagnosticKind::ZeroOccupancy => "zero-occupancy",
             DiagnosticKind::RepeatedAtom => "repeated-atom",
             DiagnosticKind::MergedSites => "merged-sites",
@@ -271,6 +306,8 @@ impl DiagnosticKind {
             DiagnosticKind::IgnoredOxidationState => "ignored-oxidation-state",
             DiagnosticKind::MultiplicityMismatch => "multiplicity-mismatch",
             DiagnosticKind::CollidingAtoms => "colliding-atoms",
+            DiagnosticKind::IgnoredModulation => "ignored-modulation",
+            DiagnosticKind::IgnoredMagnetism => "ignored-magnetism",
         }
     }
 }

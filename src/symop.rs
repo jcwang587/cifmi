@@ -64,7 +64,12 @@ impl SymOp {
                     if c.fract() != 0.0 {
                         return Err(bad("non-integer rotation coefficient"));
                     }
-                    op.rotation[row][col] += c as i32;
+                    let entry = &mut op.rotation[row][col];
+                    *entry = (f64::from(i32::MIN)..=f64::from(i32::MAX))
+                        .contains(&c)
+                        .then(|| entry.checked_add(c as i32))
+                        .flatten()
+                        .ok_or_else(|| bad("rotation coefficient out of range"))?;
                     i += 1;
                     // A trailing constant written as "x/2" is not crystallographic.
                 } else {
@@ -121,17 +126,21 @@ pub(crate) fn table_operations(indices: &[u16]) -> Vec<SymOp> {
         .collect()
 }
 
+/// A number or fraction, where finite.
 fn parse_number(text: &str) -> Option<f64> {
-    match text.split_once('/') {
+    let value = match text.split_once('/') {
         Some((n, d)) => {
             let (n, d): (f64, f64) = (n.parse().ok()?, d.parse().ok()?);
-            (d != 0.0).then_some(n / d)
+            (d != 0.0).then_some(n / d)?
         }
-        None => text.parse().ok(),
-    }
+        None => text.parse().ok()?,
+    };
+    value.is_finite().then_some(value)
 }
 
-fn determinant(r: &[[i32; 3]; 3]) -> i32 {
+/// The determinant, in a type wide enough for any entries.
+fn determinant(r: &[[i32; 3]; 3]) -> i128 {
+    let r = r.map(|row| row.map(i128::from));
     r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
         - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
         + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
@@ -154,6 +163,18 @@ mod tests {
         assert_eq!(op.translation, [0.5, 0.5, 0.0]);
         assert!(SymOp::parse("x,y").is_err());
         assert!(SymOp::parse("x,x,z").is_err());
+    }
+
+    #[test]
+    fn coefficients_out_of_range_are_errors() {
+        assert!(SymOp::parse("2147483647x+x,y,z").is_err());
+        assert!(SymOp::parse("99999999999x,y,z").is_err());
+        assert!(SymOp::parse(&format!("x+{},y,z", "9".repeat(400))).is_err());
+        // 3 × -1431655765 is 1 in 32-bit arithmetic that wraps around.
+        assert!(SymOp::parse("3x,-1431655765y,z").is_err());
+        // The 32-bit range reaches one further below zero than above it.
+        assert!(SymOp::parse("x-2147483648y,y,z").is_ok());
+        assert!(SymOp::parse("x+2147483648y,y,z").is_err());
     }
 
     #[test]

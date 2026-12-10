@@ -28,6 +28,11 @@ const FRACT: [&str; 3] = [
     "_atom_site_fract_y",
     "_atom_site_fract_z",
 ];
+const CARTESIAN: [&str; 3] = [
+    "_atom_site_cartn_x",
+    "_atom_site_cartn_y",
+    "_atom_site_cartn_z",
+];
 
 /// Atoms closer than this, in Å, collide unless their sites' occupancies
 /// allow only one of them at a time.
@@ -37,16 +42,15 @@ const COLLISION_DISTANCE: f64 = 0.5;
 /// site fuller than that is overfull.
 pub(crate) const OCCUPANCY_ROUNDING: f64 = 1e-6;
 
+/// Whether occupancies adding up to `total`, with the standard uncertainty
+/// `uncertainty`, fill a site more than the CIF dictionary allows: past 1 by
+/// more than three standard uncertainties, and by more than rounding.
+fn significantly_overfull(total: f64, uncertainty: f64) -> bool {
+    total - 1.0 > OCCUPANCY_ROUNDING.max(3.0 * uncertainty)
+}
+
 /// B = 8π²U: a displacement B per U, both in Å².
 const B_PER_U: f64 = 8.0 * PI * PI;
-
-/// A partly occupied site whose file says nothing of its site symmetry, and
-/// whose cell's declared contents do not settle it, is on a special position
-/// when it lies closer than this, in Å: farther, its images there are read
-/// as an atom split around it. The declared formulas of the COD sample's
-/// cases put the distance here: offsets up to 0.0105 Å are rounding, one of
-/// 0.021 Å a split atom.
-const ROUNDING_DISTANCE: f64 = 0.015;
 
 /// Read the first structure in CIF text: the named block, or else the first
 /// block listing atom positions that yields a structure.
@@ -56,7 +60,7 @@ pub(crate) fn read(text: &str, options: &CifOptions) -> Result<Structure, Error>
     for block in &blocks {
         let wanted = match &options.block {
             Some(name) => block.name.eq_ignore_ascii_case(name),
-            None => block.has(FRACT[0]),
+            None => block.has(FRACT[0]) || block.has(CARTESIAN[0]),
         };
         if !wanted {
             continue;
@@ -70,76 +74,122 @@ pub(crate) fn read(text: &str, options: &CifOptions) -> Result<Structure, Error>
     }
     Err(first_error.unwrap_or_else(|| match &options.block {
         Some(name) => Error::cif(format!("no data block named {name:?}")),
-        None => Error::cif("no data block lists atom positions (_atom_site_fract_x)"),
+        None => Error::cif(
+            "no data block lists atom positions (_atom_site_fract_x or _atom_site_Cartn_x)",
+        ),
     }))
 }
 
 fn structure(block: &Block<'_>, options: &CifOptions) -> Result<Structure, Error> {
-    if block.names().any(|k| {
-        k.contains("_space_group_magn")
-            || k.contains("_atom_site_moment")
-            || k.contains("_space_group_symop_magn")
-    }) {
-        return Err(Error::cif("magnetic CIFs are not supported"));
-    }
-    if block.names().any(|k| {
-        k.starts_with("_space_group_symop_ssg")
-            || k.starts_with("_cell_modulation_dimension")
-            || k.starts_with("_cell_wave_vector")
-    }) {
+    if block.names().any(|k| k.starts_with("_cell_subsystem")) {
         return Err(Error::cif(
-            "modulated structures (superspace groups) are not supported",
+            "composite structures are not supported: their subsystems have cells of their own",
         ));
     }
     let mut diagnostics = block.diagnostics.clone();
-    let cell = cell(block, &mut diagnostics)?;
-    let lattice = cell_lattice(&cell)?;
+    if block.names().any(|k| {
+        k.starts_with("_cell_modulation_dimension")
+            || k.starts_with("_cell_wave_vector")
+            || k.starts_with("_space_group_symop_ssg")
+    }) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::IgnoredModulation,
+            "a modulated structure: its average structure is read, without the modulation",
+        ));
+    }
+    if block.names().any(|k| {
+        k.starts_with("_space_group_symop_magn_operation") || k.starts_with("_atom_site_moment")
+    }) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::IgnoredMagnetism,
+            "a magnetic structure: its atoms are read, without their magnetic moments or the operations' time reversal",
+        ));
+    }
+    let written = cell(block, &mut diagnostics)?;
+    let lattice = cell_lattice(&written.parameters)?;
     let space_group = symmetry::names(block);
-    let rows = rows(block, &lattice, options, &mut diagnostics)?;
+    let formula = formula_sum(block);
+    let declared = formula
+        .as_ref()
+        .and_then(|formula| declared_contents(formula, block));
+    let declared = declared.as_ref();
+    let rows = rows(block, &lattice, options, formula.as_ref(), &mut diagnostics)?;
     if rows.is_empty() {
         return Err(Error::cif("no atom sites"));
     }
-    let declared = declared_formula(block);
-    let (operations, symmetry_source, assembly) = match symmetry::resolve(block, &mut diagnostics)?
-    {
-        Source::Listed { tag, operations } => {
-            let assembly = assemble(&rows, &operations, &lattice, options, declared.as_deref())?;
-            let source = SymmetrySource::Listed { tag: tag.into() };
-            (operations, source, assembly)
-        }
-        Source::Named {
-            tag,
-            value,
-            candidates,
-        } => {
-            let (candidate, assembly) = settle(
-                &rows,
-                &cell,
-                &lattice,
-                options,
-                declared.as_deref(),
+    let fits = |operations: &[SymOp]| symmetric_cell(operations, &written.parameters).is_ok();
+    let (operations, symmetry_source, settled) =
+        match symmetry::resolve(block, fits, &mut diagnostics)? {
+            Source::Listed { tag, operations } => {
+                let cell = cell_with_symmetry(&operations, &written.parameters)?;
+                let lattice = cell_lattice(&cell)?;
+                let assembly = assemble(&rows, &operations, &lattice, options, declared);
+                let source = SymmetrySource::Listed { tag: tag.into() };
+                (
+                    operations,
+                    source,
+                    Settled {
+                        cell,
+                        lattice,
+                        assembly,
+                    },
+                )
+            }
+            Source::Named {
                 tag,
-                &value,
-                candidates,
-                &mut diagnostics,
-            )?;
-            let source = SymmetrySource::Table {
-                tag: tag.into(),
                 value,
-            };
-            (candidate.operations, source, assembly)
-        }
-        Source::Unspecified => {
-            diagnostics.push(Diagnostic::new(
-                DiagnosticKind::NoSymmetry,
-                "no symmetry operations, space-group name or number; read as P1",
-            ));
-            let operations = vec![SymOp::IDENTITY];
-            let assembly = assemble(&rows, &operations, &lattice, options, declared.as_deref())?;
-            (operations, SymmetrySource::P1, assembly)
-        }
-    };
-    diagnostics.extend(cell_symmetry(&operations, &lattice)?);
+                candidates,
+            } => {
+                let (operations, settled) = settle(
+                    &rows,
+                    &written,
+                    options,
+                    declared,
+                    tag,
+                    &value,
+                    candidates,
+                    &mut diagnostics,
+                )?;
+                let source = SymmetrySource::Table {
+                    tag: tag.into(),
+                    value,
+                };
+                (operations, source, settled)
+            }
+            Source::Unspecified => {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::NoSymmetry,
+                    "no symmetry operations, space-group name or number; read as P1",
+                ));
+                let operations = vec![SymOp::IDENTITY];
+                let assembly = assemble(&rows, &operations, &lattice, options, declared);
+                let cell = written.parameters;
+                (
+                    operations,
+                    SymmetrySource::P1,
+                    Settled {
+                        cell,
+                        lattice,
+                        assembly,
+                    },
+                )
+            }
+        };
+    let Settled {
+        cell,
+        lattice,
+        assembly,
+    } = settled;
+    let changes = written.changes(&cell);
+    if !changes.is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::CellSymmetryMismatch,
+            format!(
+                "the cell departs from the symmetry of its operations by more than its precision; read with the symmetry: {}",
+                changes.join(", ")
+            ),
+        ));
+    }
     diagnostics.extend(assembly.diagnostics);
     Ok(Structure {
         name: block.name.to_string(),
@@ -152,6 +202,14 @@ fn structure(block: &Block<'_>, options: &CifOptions) -> Result<Structure, Error
         atoms: assembly.atoms,
         diagnostics,
     })
+}
+
+/// A cell with the symmetry of the operations read, its lattice, and the
+/// atoms assembled in it.
+struct Settled {
+    cell: CellParameters,
+    lattice: Lattice,
+    assembly: Assembly,
 }
 
 /// The lattice of a cell, which must be at least 0.01 Å thick between each
@@ -167,112 +225,185 @@ pub(crate) fn cell_lattice(cell: &CellParameters) -> Result<Lattice, Error> {
     Ok(lattice)
 }
 
-/// A departure of the cell from the symmetry of its operations above this,
-/// relative to the metric, is an error: about 1 % in a length or 0.6° in an
-/// angle.
-const CELL_SYMMETRY_ERROR: f64 = 1e-2;
-/// Above this the departure is reported; below it is rounding.
-const CELL_SYMMETRY_NOTE: f64 = 1e-5;
+/// A cell has the symmetry of a group of operations where its mean over
+/// them (see [`symmetric_cell`]) differs from it by no more than this in
+/// each length, relative, and [`CELL_ANGLE_TOLERANCE`] in each angle, the
+/// established crystallographic default.
+const CELL_LENGTH_TOLERANCE: f64 = 0.01;
+/// See [`CELL_LENGTH_TOLERANCE`]: degrees.
+const CELL_ANGLE_TOLERANCE: f64 = 1.0;
+/// A parameter of the mean cell within this of the cell's own, relative, is
+/// the cell's own, off by the arithmetic's rounding.
+const CELL_ROUNDING: f64 = 1e-9;
 
-/// Every operation must be an isometry of the cell: its rotation R must
-/// keep the metric G = M Mᵀ (RᵀGR = G). The largest relative change of an
-/// entry, |(RᵀGR − G)ᵢⱼ| / √(Gᵢᵢ Gⱼⱼ), is an error above
-/// [`CELL_SYMMETRY_ERROR`] (a cubic name on an orthorhombic cell) and a
-/// diagnostic above [`CELL_SYMMETRY_NOTE`] (an angle of 90.06° under a
-/// two-fold axis), returned to report; the cell is read as given.
-pub(crate) fn cell_symmetry(
+/// The cell with the symmetry of `operations` (see [`symmetric_cell`]), or
+/// the error that it does not have it.
+pub(crate) fn cell_with_symmetry(
     operations: &[SymOp],
-    lattice: &Lattice,
-) -> Result<Option<Diagnostic>, Error> {
-    let m = lattice.matrix();
-    let dot = |u: &[f64; 3], v: &[f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-    let mut g = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            g[i][j] = dot(&m[i], &m[j]);
-        }
-    }
-    let mut worst: Option<(f64, &SymOp, usize, usize, f64)> = None;
+    cell: &CellParameters,
+) -> Result<CellParameters, Error> {
+    symmetric_cell(operations, cell).map_err(|reason| {
+        Error::cif(format!(
+            "the cell does not have the symmetry of its operations: {reason}"
+        ))
+    })
+}
+
+/// The cell with the symmetry of `operations`: the mean of its metric G over
+/// their rotations R, (1/n) Σ RᵀGR, which leaves a cell with the symmetry
+/// as it is. A parameter the mean changes by no more than the arithmetic's
+/// rounding keeps the cell's value. A cell further from the mean than 1 %
+/// in a length or 1° in an angle does not have the symmetry: an error, with
+/// the reason.
+fn symmetric_cell(operations: &[SymOp], cell: &CellParameters) -> Result<CellParameters, String> {
+    let given = parameters(cell);
+    let [a, b, c] = [given[0], given[1], given[2]];
+    let [cos_alpha, cos_beta, cos_gamma] =
+        [given[3], given[4], given[5]].map(|x| x.to_radians().cos());
+    let g = [
+        [a * a, a * b * cos_gamma, a * c * cos_beta],
+        [a * b * cos_gamma, b * b, b * c * cos_alpha],
+        [a * c * cos_beta, b * c * cos_alpha, c * c],
+    ];
+    let mut mean = [[0.0; 3]; 3];
     for op in operations {
         let r = op.rotation;
-        for i in 0..3 {
-            for j in i..3 {
-                let mut image = 0.0;
+        for (i, row) in mean.iter_mut().enumerate() {
+            for (j, entry) in row.iter_mut().enumerate() {
                 for k in 0..3 {
                     for l in 0..3 {
-                        image += f64::from(r[k][i]) * g[k][l] * f64::from(r[l][j]);
+                        *entry += f64::from(r[k][i]) * g[k][l] * f64::from(r[l][j]);
                     }
-                }
-                let departure = (image - g[i][j]).abs() / (g[i][i] * g[j][j]).sqrt();
-                if worst.is_none_or(|w| departure > w.0) {
-                    worst = Some((departure, op, i, j, image));
                 }
             }
         }
     }
-    let Some((departure, op, i, j, image)) = worst else {
-        return Ok(None);
+    let n = operations.len().max(1) as f64;
+    let lengths = [0, 1, 2].map(|i| (mean[i][i] / n).sqrt());
+    let angle = |i: usize, j: usize| {
+        (mean[i][j] / n / (lengths[i] * lengths[j]))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees()
     };
-    if departure <= CELL_SYMMETRY_NOTE {
-        return Ok(None);
-    }
-    let axes = ["a", "b", "c"];
-    let what = if i == j {
-        format!(
-            "maps {} ({:.4} Å) onto a vector of {:.4} Å",
-            axes[i],
-            g[i][i].sqrt(),
-            image.max(0.0).sqrt()
-        )
-    } else {
-        let angle = |v: f64| {
-            (v / (g[i][i] * g[j][j]).sqrt())
-                .clamp(-1.0, 1.0)
-                .acos()
-                .to_degrees()
+    let means = [
+        lengths[0],
+        lengths[1],
+        lengths[2],
+        angle(1, 2),
+        angle(0, 2),
+        angle(0, 1),
+    ];
+    let names = ["a", "b", "c", "α", "β", "γ"];
+    for k in 0..6 {
+        let (far, unit) = if k < 3 {
+            (
+                1.0 - given[k].min(means[k]) / given[k].max(means[k]) > CELL_LENGTH_TOLERANCE,
+                " Å",
+            )
+        } else {
+            ((given[k] - means[k]).abs() > CELL_ANGLE_TOLERANCE, "°")
         };
-        format!(
-            "changes the angle between {} and {} from {:.3}° to {:.3}°",
-            axes[i],
-            axes[j],
-            angle(g[i][j]),
-            angle(image)
-        )
-    };
-    if departure > CELL_SYMMETRY_ERROR {
-        return Err(Error::cif(format!(
-            "the cell does not have the symmetry of its operations: {} {what}",
-            symmetry::xyz(op, ",")
-        )));
+        if far || !means[k].is_finite() {
+            return Err(format!(
+                "{} is {}{unit}, where the symmetry makes it {:.4}{unit}",
+                names[k], given[k], means[k]
+            ));
+        }
     }
-    Ok(Some(Diagnostic::new(
-        DiagnosticKind::CellSymmetryMismatch,
-        format!(
-            "the cell departs from the symmetry of its operations: {} {what}",
-            symmetry::xyz(op, ",")
-        ),
-    )))
+    let read = |k: usize| {
+        if (means[k] - given[k]).abs() <= CELL_ROUNDING * given[k].abs() {
+            given[k]
+        } else {
+            means[k]
+        }
+    };
+    Ok(CellParameters {
+        a: read(0),
+        b: read(1),
+        c: read(2),
+        alpha: read(3),
+        beta: read(4),
+        gamma: read(5),
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Values.
 
-/// A number as CIF writes it, without its standard uncertainty (`0.25(3)`
-/// is 0.25); `None` for a placeholder, `Some(Err)` for anything else that is
-/// not a finite number.
-fn number(value: &Value<'_>) -> Option<Result<f64, ()>> {
+/// A number as CIF writes it, with the standard uncertainty the file gives
+/// it in parentheses: `0.25(3)` is 0.25 with 0.03.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Measured {
+    value: f64,
+    /// 0 where the file gives none: the value is read as written.
+    uncertainty: f64,
+    /// Half a unit of the last digit, the rounding of a value written with
+    /// decimals (`0.25` is 0.25 to 0.005); 0 for a whole number (an
+    /// occupancy of `1`, an angle of `90`), which is exact, and for a value
+    /// the file leaves to the dictionary's default.
+    rounding: f64,
+}
+
+impl Measured {
+    /// A value the file leaves to the dictionary's default, exact.
+    fn exact(value: f64) -> Self {
+        Measured {
+            value,
+            uncertainty: 0.0,
+            rounding: 0.0,
+        }
+    }
+
+    /// How far the value can lie from the one written: three standard
+    /// uncertainties, the CIF dictionary's measure of a significant
+    /// difference, where the file gives one; else its rounding.
+    fn precision(self) -> f64 {
+        if self.uncertainty > 0.0 {
+            3.0 * self.uncertainty
+        } else {
+            self.rounding
+        }
+    }
+}
+
+/// A number as CIF writes it and its standard uncertainty, which counts in
+/// units of the number's last digit (`1.234(12)` is 1.234 with 0.012,
+/// `1.5e-3(2)` is 0.0015 with 0.0002); `None` for a placeholder, `Some(Err)`
+/// for anything else that is not a finite number.
+fn measured(value: &Value<'_>) -> Option<Result<Measured, ()>> {
     if value.is_placeholder() {
         return None;
     }
     let text = value.text.trim();
-    let digits = text.split_once('(').map_or(text, |(v, _)| v).trim();
-    Some(
-        digits
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .ok_or(()),
-    )
+    let (written, digits) = match text.split_once('(') {
+        Some((written, rest)) => (written.trim(), rest.split(')').next()),
+        None => (text, None),
+    };
+    let Some(value) = written.parse::<f64>().ok().filter(|v| v.is_finite()) else {
+        return Some(Err(()));
+    };
+    let (mantissa, exponent) = written
+        .split_once(['e', 'E'])
+        .map_or((written, 0), |(m, e)| (m, e.parse::<i32>().unwrap_or(0)));
+    let decimals = mantissa.split_once('.').map_or(0, |(_, d)| d.len()) as i32;
+    let unit = 10f64.powi(exponent.saturating_sub(decimals));
+    let uncertainty = digits
+        .and_then(|digits| digits.trim().parse::<u32>().ok())
+        .map_or(0.0, |digits| f64::from(digits) * unit);
+    let whole = !mantissa.contains('.') && exponent == 0;
+    Some(Ok(Measured {
+        value,
+        uncertainty,
+        rounding: if whole { 0.0 } else { unit / 2.0 },
+    }))
+}
+
+/// A number as CIF writes it, without its standard uncertainty (`0.25(3)`
+/// is 0.25); `None` for a placeholder, `Some(Err)` for anything else that is
+/// not a finite number.
+fn number(value: &Value<'_>) -> Option<Result<f64, ()>> {
+    measured(value).map(|m| m.map(|m| m.value))
 }
 
 /// Up to five of `items`, and how many more.
@@ -284,8 +415,40 @@ fn some_of(items: &[String]) -> String {
     }
 }
 
-fn cell(block: &Block<'_>, diagnostics: &mut Vec<Diagnostic>) -> Result<CellParameters, Error> {
-    let read = |tag: &str| block.value(tag).map(|v| (v, number(v)));
+/// The cell as the file writes it: its parameters, and how far each can
+/// lie from the value written (see [`Measured::precision`]).
+struct WrittenCell {
+    parameters: CellParameters,
+    precision: [f64; 6],
+}
+
+impl WrittenCell {
+    /// The parameters `cell` changes by more than their precision, as the
+    /// report gives them.
+    fn changes(&self, cell: &CellParameters) -> Vec<String> {
+        let written = parameters(&self.parameters);
+        let read = parameters(cell);
+        let names = ["a", "b", "c", "α", "β", "γ"];
+        (0..6)
+            .filter(|&k| (read[k] - written[k]).abs() > self.precision[k])
+            .map(|k| {
+                let (unit, decimals) = if k < 3 { (" Å", 4) } else { ("°", 3) };
+                format!(
+                    "{} {}{unit} as {:.decimals$}{unit}",
+                    names[k], written[k], read[k]
+                )
+            })
+            .collect()
+    }
+}
+
+/// A cell's a, b, c, α, β and γ.
+fn parameters(cell: &CellParameters) -> [f64; 6] {
+    [cell.a, cell.b, cell.c, cell.alpha, cell.beta, cell.gamma]
+}
+
+fn cell(block: &Block<'_>, diagnostics: &mut Vec<Diagnostic>) -> Result<WrittenCell, Error> {
+    let read = |tag: &str| block.value(tag).map(|v| (v, measured(v)));
     let length = |tag: &str| match read(tag) {
         Some((_, Some(Ok(v)))) => Ok(v),
         Some((value, Some(Err(())))) => Err(Error::cif(format!(
@@ -305,35 +468,47 @@ fn cell(block: &Block<'_>, diagnostics: &mut Vec<Diagnostic>) -> Result<CellPara
                 DiagnosticKind::DefaultValue,
                 format!("{tag} is not given; read as the CIF dictionary's default of 90°"),
             ));
-            Ok(90.0)
+            Ok(Measured::exact(90.0))
         }
     };
-    Ok(CellParameters {
-        a: length("_cell_length_a")?,
-        b: length("_cell_length_b")?,
-        c: length("_cell_length_c")?,
-        alpha: angle("_cell_angle_alpha")?,
-        beta: angle("_cell_angle_beta")?,
-        gamma: angle("_cell_angle_gamma")?,
+    let written = [
+        length("_cell_length_a")?,
+        length("_cell_length_b")?,
+        length("_cell_length_c")?,
+        angle("_cell_angle_alpha")?,
+        angle("_cell_angle_beta")?,
+        angle("_cell_angle_gamma")?,
+    ];
+    let v = written.map(|m| m.value);
+    Ok(WrittenCell {
+        parameters: CellParameters {
+            a: v[0],
+            b: v[1],
+            c: v[2],
+            alpha: v[3],
+            beta: v[4],
+            gamma: v[5],
+        },
+        precision: written.map(Measured::precision),
     })
 }
 
-/// The cell's contents the file declares, `_chemical_formula_sum` times
-/// `_cell_formula_units_Z`, by element; `None` without both, or when the
-/// formula is not a plain run of symbols and counts (`C12 H20 O6 Zn`).
-fn declared_formula(block: &Block<'_>) -> Option<Vec<(Element, f64)>> {
+/// Amounts by atomic number (deuterium counted as hydrogen), each with its
+/// precision: how far the amount can lie from the one given.
+type Contents = FxHashMap<u8, (f64, f64)>;
+
+/// The formula the file declares, `_chemical_formula_sum`: amounts per
+/// formula unit, each count's precision its rounding (a count written as a
+/// whole number is exact); `None` without one, or when it is not a plain
+/// run of symbols and counts (`C12 H20 O6 Zn`).
+fn formula_sum(block: &Block<'_>) -> Option<Contents> {
     let formula = block.value("_chemical_formula_sum")?;
-    let z = block.value("_cell_formula_units_z")?;
-    if formula.is_placeholder() || z.is_placeholder() {
-        return None;
-    }
-    let z: f64 = z.text.split('(').next()?.trim().parse().ok()?;
-    if !(z.is_finite() && z > 0.0) {
+    if formula.is_placeholder() {
         return None;
     }
     let text = formula.text.trim();
     let bytes = text.as_bytes();
-    let mut amounts = Vec::new();
+    let mut contents = Contents::default();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
@@ -353,34 +528,68 @@ fn declared_formula(block: &Block<'_>) -> Option<Vec<(Element, f64)>> {
         while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
             i += 1;
         }
-        let count: f64 = if digits == i {
+        let written = &text[digits..i];
+        let count: f64 = if written.is_empty() {
             1.0
         } else {
-            text[digits..i].parse().ok()?
+            written.parse().ok()?
         };
-        amounts.push((element, count * z));
+        let rounding = written.split_once('.').map_or(0.0, |(_, decimals)| {
+            0.5 * 10f64.powi(-(decimals.len() as i32))
+        });
+        let entry = contents.entry(element.z()).or_insert((0.0, 0.0));
+        entry.0 += count;
+        entry.1 += rounding;
     }
-    (!amounts.is_empty()).then_some(amounts)
+    (!contents.is_empty()).then_some(contents)
 }
 
-/// Whether an assembly holds the declared contents, element by element
-/// (deuterium counted as hydrogen), within 1.5 % or 0.05 atoms.
-fn matches_declared(assembly: &Assembly, declared: &[(Element, f64)]) -> bool {
-    let mut cell: FxHashMap<u8, f64> = FxHashMap::default();
-    for atom in &assembly.atoms {
-        for o in &assembly.sites[atom.site].occupants {
-            *cell.entry(o.element.z()).or_insert(0.0) += o.occupancy;
-        }
+/// The cell's contents the file declares: its formula (see
+/// [`formula_sum`]) times `_cell_formula_units_Z`, each precision times Z;
+/// `None` without Z.
+fn declared_contents(formula: &Contents, block: &Block<'_>) -> Option<Contents> {
+    let z = block.value("_cell_formula_units_z")?;
+    if z.is_placeholder() {
+        return None;
     }
-    let mut wanted: FxHashMap<u8, f64> = FxHashMap::default();
-    for (element, amount) in declared {
-        *wanted.entry(element.z()).or_insert(0.0) += amount;
+    let z: f64 = z.text.split('(').next()?.trim().parse().ok()?;
+    if !(z.is_finite() && z > 0.0) {
+        return None;
     }
-    cell.keys().chain(wanted.keys()).all(|z| {
-        let have = cell.get(z).copied().unwrap_or(0.0);
-        let want = wanted.get(z).copied().unwrap_or(0.0);
-        (have - want).abs() <= (0.015 * want).max(0.05)
+    Some(
+        formula
+            .iter()
+            .map(|(&element, &(count, precision))| (element, (count * z, precision * z)))
+            .collect(),
+    )
+}
+
+/// How far an amount read lies from the declared one, each with its
+/// precision: `None` where they do not agree, differing by more than the
+/// two precisions and the arithmetic's rounding.
+fn off_by((have, spread): (f64, f64), (want, precision): (f64, f64)) -> Option<f64> {
+    let off = (have - want).abs();
+    (off <= spread + precision + OCCUPANCY_ROUNDING * (1.0 + want)).then_some(off)
+}
+
+/// How far contents read lie from the declared ones, in atoms of the cell
+/// over all elements: `None` where an element's amounts do not agree (see
+/// [`off_by`]).
+fn departure(have: &Contents, declared: &Contents) -> Option<f64> {
+    let missing = declared.keys().filter(|z| !have.contains_key(z));
+    have.keys().chain(missing).try_fold(0.0, |sum, z| {
+        let off = off_by(
+            have.get(z).copied().unwrap_or_default(),
+            declared.get(z).copied().unwrap_or_default(),
+        )?;
+        Some(sum + off)
     })
+}
+
+/// A departure as a key that orders readings nearest the declared contents
+/// first, to the arithmetic's rounding, and those that do not agree last.
+fn nearness(departure: Option<f64>) -> u64 {
+    departure.map_or(u64::MAX, |off| (off / OCCUPANCY_ROUNDING).round() as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -391,9 +600,15 @@ struct Row {
     label: String,
     element: Element,
     oxidation: f64,
-    occupancy: f64,
+    occupancy: Measured,
+    /// The width of a modulated atom's crenel or sawtooth function (see
+    /// [`Occupancies`]).
+    width: Option<Measured>,
     u_iso: f64,
     position: [f64; 3],
+    /// How far each fractional coordinate can lie from the one written (see
+    /// [`Measured::precision`]).
+    position_precision: [f64; 3],
     /// `_atom_site_site_symmetry_multiplicity`.
     site_multiplicity: Option<usize>,
     /// `_atom_site_symmetry_multiplicity`, the name it replaces.
@@ -408,59 +623,167 @@ struct Row {
     disordered: bool,
 }
 
-/// Pseudo-atoms for groups, read as their heaviest atom.
-const PSEUDO_ATOMS: [(&str, &str); 5] = [
-    ("Wat", "O"),
-    ("wat", "O"),
-    ("OH2", "O"),
-    ("OH", "O"),
-    ("NO3", "N"),
-];
+/// The elements a type symbol or label can name, the one read first: its
+/// first two letters in title case where they name an element (`Fe1` and
+/// `FE1` are Fe), else its first letter (`O2-` is O), as established
+/// readers read them. Where the code writes its second letter as a capital
+/// (`CN1`) and its first letter names an element too, that is the other.
+fn element_readings(code: &str) -> Vec<Element> {
+    let mut chars = code.chars();
+    let Some(first) = chars.next().filter(char::is_ascii_alphabetic) else {
+        return Vec::new();
+    };
+    let second = chars.next().filter(char::is_ascii_alphabetic);
+    let one = Element::from_symbol(&first.to_ascii_uppercase().to_string()).ok();
+    let two = second.and_then(|second| {
+        let symbol = format!(
+            "{}{}",
+            first.to_ascii_uppercase(),
+            second.to_ascii_lowercase()
+        );
+        Element::from_symbol(&symbol).ok()
+    });
+    match (two, one) {
+        (Some(two), Some(one)) if second.is_some_and(|c| c.is_ascii_uppercase()) => {
+            vec![two, one]
+        }
+        (Some(two), _) => vec![two],
+        (None, Some(one)) => vec![one],
+        (None, None) => Vec::new(),
+    }
+}
 
-/// Water's own oxygen and hydrogen, which are atoms.
-const WATER_ATOMS: [(&str, &str); 2] = [("Ow", "O"), ("Hw", "H")];
+/// Of the two elements a code leaves open (`CN1`: Cn or C), the one its
+/// row's label names, else the one of them the file's formula lists (see
+/// [`formula_sum`]), where either names just one; else the first, the two
+/// letters.
+fn settle_element(open: [Element; 2], label: Option<&str>, formula: Option<&Contents>) -> Element {
+    if let Some(label) = label {
+        if let [named] = element_readings(label)[..] {
+            if open.contains(&named) {
+                return named;
+            }
+        }
+    }
+    if let Some(formula) = formula {
+        let listed: Vec<Element> = open
+            .into_iter()
+            .filter(|e| formula.contains_key(&e.z()))
+            .collect();
+        if let [named] = listed[..] {
+            return named;
+        }
+    }
+    open[0]
+}
 
-/// The element symbol a type symbol or label names, and whether it stands
-/// for a group: a pseudo-atom or water prefix; else the first two
-/// characters in title case when they name an element (`FE1` is Fe), else
-/// the first alone (`O2-` is O); else a capital with its lowercase letters,
-/// after a leading `w` for water, to be checked against the elements.
-fn element_symbol(raw: &str) -> Option<(String, bool)> {
-    for (prefix, element) in PSEUDO_ATOMS {
-        if raw.starts_with(prefix) {
-            return Some((element.to_string(), true));
+/// Water's oxygen where a code is written `Wat` (`Wat1`, `wat2`), as
+/// established readers read that notation; `None` for any other code.
+fn water_oxygen(code: &str) -> Option<Element> {
+    if code.starts_with("Wat") || code.starts_with("wat") {
+        Element::from_symbol("O").ok()
+    } else {
+        None
+    }
+}
+
+/// The elements of a type symbol written as the formula of a group: more
+/// than one element symbol, each in its standard case with an optional
+/// count, then an optional charge (`OH`, `OH-`, `H2O`), where its first two
+/// letters name no element (so not `NI` or `CuP1`); `None` for any other.
+fn group_elements(code: &str) -> Option<Vec<Element>> {
+    if element_readings(code)
+        .first()
+        .is_some_and(|e| e.symbol().len() == 2)
+    {
+        return None;
+    }
+    let bytes = code.as_bytes();
+    let mut elements = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_uppercase() {
+        let two = bytes
+            .get(i + 1)
+            .filter(|c| c.is_ascii_lowercase())
+            .and_then(|_| Element::from_symbol(&code[i..i + 2]).ok());
+        let (element, length) = match two {
+            Some(element) => (element, 2),
+            None => (Element::from_symbol(&code[i..i + 1]).ok()?, 1),
+        };
+        elements.push(element);
+        i += length;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
         }
     }
-    for (prefix, element) in WATER_ATOMS {
-        if raw.starts_with(prefix) {
-            return Some((element.to_string(), false));
+    let charge = code[i..].trim_matches(|c: char| c.is_ascii_digit());
+    let charged = code[i..].is_empty() || charge == "+" || charge == "-";
+    (elements.len() > 1 && charged).then_some(elements)
+}
+
+/// A transformation of coordinates, x' = M x + v: the matrix M and the
+/// vector v.
+type Affine = ([[f64; 3]; 3], [f64; 3]);
+
+/// The file's transformation of Cartesian coordinates into fractional ones,
+/// frac = F cart + v: `_atom_sites_fract_tran_matrix_ij` and `_vector_i`, or
+/// the inverse of `_atom_sites_Cartn_tran_matrix_ij` and `_vector_i`, which
+/// transform the other way. A vector left out is zero.
+fn to_fractional(block: &Block<'_>) -> Result<Affine, Error> {
+    let read = |prefix: &str| -> Result<Option<Affine>, Error> {
+        let value = |tag: String| match block.value(&tag).and_then(number) {
+            None => Ok(None),
+            Some(Ok(v)) => Ok(Some(v)),
+            Some(Err(())) => Err(Error::cif(format!("{tag} is not a number"))),
+        };
+        let mut matrix = [[None; 3]; 3];
+        for (r, row) in matrix.iter_mut().enumerate() {
+            for (c, entry) in row.iter_mut().enumerate() {
+                *entry = value(format!("{prefix}_matrix_{}{}", r + 1, c + 1))?;
+            }
         }
-    }
-    let mut two = String::new();
-    for (i, c) in raw.chars().take(2).enumerate() {
-        if i == 0 {
-            two.extend(c.to_uppercase());
-        } else {
-            two.extend(c.to_lowercase());
+        if matrix.iter().flatten().all(Option::is_none) {
+            return Ok(None);
         }
-    }
-    if Element::from_symbol(&two).is_ok() {
-        return Some((two, false));
-    }
-    let first: String = raw.chars().take(1).flat_map(char::to_uppercase).collect();
-    if !first.is_empty() && Element::from_symbol(&first).is_ok() {
-        return Some((first, false));
-    }
-    let rest = raw.strip_prefix('w').unwrap_or(raw);
-    let mut chars = rest.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_uppercase() => {
-            let lower: String = chars.take_while(|c| c.is_ascii_lowercase()).collect();
-            let prefix = if rest.len() < raw.len() { "w" } else { "" };
-            Some((format!("{prefix}{c}{lower}"), false))
+        let Some(matrix) = matrix
+            .iter()
+            .map(|row| row.iter().copied().collect::<Option<Vec<f64>>>())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Err(Error::cif(format!("{prefix}_matrix is not given whole")));
+        };
+        let matrix = [0, 1, 2].map(|r| [0, 1, 2].map(|c| matrix[r][c]));
+        let mut vector = [0.0; 3];
+        for (r, entry) in vector.iter_mut().enumerate() {
+            *entry = value(format!("{prefix}_vector_{}", r + 1))?.unwrap_or(0.0);
         }
-        _ => None,
+        Ok(Some((matrix, vector)))
+    };
+    if let Some(transformation) = read("_atom_sites_fract_tran")? {
+        return Ok(transformation);
     }
+    if let Some((matrix, vector)) = read("_atom_sites_cartn_tran")? {
+        let inverse = inverse(&matrix)
+            .ok_or_else(|| Error::cif("_atom_sites_Cartn_tran_matrix has no inverse"))?;
+        let shift = [0, 1, 2].map(|r| -(0..3).map(|c| inverse[r][c] * vector[c]).sum::<f64>());
+        return Ok((inverse, shift));
+    }
+    Err(Error::cif(
+        "Cartesian coordinates need _atom_sites_fract_tran_matrix or _atom_sites_Cartn_tran_matrix to give fractional ones",
+    ))
+}
+
+/// The inverse of a 3 × 3 matrix, by its cofactors; `None` where it has
+/// none.
+fn inverse(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    // Cyclic indices give each cofactor its sign.
+    let cofactor = |r: usize, c: usize| {
+        let (r1, r2, c1, c2) = ((r + 1) % 3, (r + 2) % 3, (c + 1) % 3, (c + 2) % 3);
+        m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1]
+    };
+    let determinant: f64 = (0..3).map(|c| m[0][c] * cofactor(0, c)).sum();
+    (determinant.is_finite() && determinant != 0.0)
+        .then(|| [0, 1, 2].map(|r| [0, 1, 2].map(|c| cofactor(c, r) / determinant)))
 }
 
 /// Columns read together: of one loop, or single items alike.
@@ -512,6 +835,37 @@ fn oxidation_states(block: &Block<'_>) -> (FxHashMap<String, f64>, Vec<String>) 
         out.insert(symbol.clone(), *oxidation);
     }
     (out, unreadable)
+}
+
+/// The width of each modulated atom's crenel or sawtooth function, by label:
+/// the fraction of the modulation's period in which the atom is present.
+fn modulation_widths(block: &Block<'_>) -> FxHashMap<String, Measured> {
+    let mut out = FxHashMap::default();
+    for (labels, widths) in [
+        (
+            "_atom_site_occ_special_func_atom_site_label",
+            "_atom_site_occ_special_func_crenel_w",
+        ),
+        (
+            "_atom_site_displace_special_func_atom_site_label",
+            "_atom_site_displace_special_func_sawtooth_w",
+        ),
+    ] {
+        let (Some(labels), Some(widths)) = (block.column(labels), block.column(widths)) else {
+            continue;
+        };
+        if !together(&labels, &widths) {
+            continue;
+        }
+        for (i, label) in labels.iter().enumerate() {
+            if let Some(Ok(width)) = widths.get(i).and_then(measured) {
+                if width.value > 0.0 && width.value <= 1.0 {
+                    out.entry(label.text.to_string()).or_insert(width);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Anisotropic displacements by label, as U (Å²): U11, U22, U33, U12, U13,
@@ -577,17 +931,26 @@ fn rows(
     block: &Block<'_>,
     lattice: &Lattice,
     options: &CifOptions,
+    formula: Option<&Contents>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Vec<Row>, Error> {
-    let fract = FRACT.map(|tag| block.column(tag));
-    let [Some(xs), Some(ys), Some(zs)] = fract else {
-        return Err(Error::cif(
-            "atom sites need _atom_site_fract_x, _atom_site_fract_y and _atom_site_fract_z",
-        ));
-    };
+    // Fractional coordinates, else Cartesian ones with the transformation
+    // to fractional ones the file gives.
+    let (columns, cartesian) =
+        match (
+            FRACT.map(|tag| block.column(tag)),
+            CARTESIAN.map(|tag| block.column(tag)),
+        ) {
+            ([Some(x), Some(y), Some(z)], _) => ([x, y, z], None),
+            (_, [Some(x), Some(y), Some(z)]) => ([x, y, z], Some(to_fractional(block)?)),
+            _ => return Err(Error::cif(
+                "atom sites need _atom_site_fract_x, _y and _z, or _atom_site_Cartn_x, _y and _z",
+            )),
+        };
+    let [xs, ys, zs] = columns;
     if !(together(&xs, &ys) && together(&xs, &zs)) {
         return Err(Error::cif(
-            "_atom_site_fract_x, _y and _z are not given together",
+            "the x, y and z coordinates are not given together",
         ));
     }
     let column = |tag: &str| block.column(tag).filter(|c| together(&xs, c));
@@ -610,10 +973,12 @@ fn rows(
     }
     let (oxidation, unreadable_oxidation) = oxidation_states(block);
     let aniso = anisotropic(block);
+    let widths = modulation_widths(block);
 
     let mut rows = Vec::with_capacity(xs.len());
-    let (mut placeholders, mut dummies, mut empty, mut pseudo, mut ignored) =
-        (0usize, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut placeholders, mut dummies, mut empty, mut ignored) =
+        (0usize, Vec::new(), Vec::new(), Vec::new());
+    let (mut groups, mut settled) = (Vec::new(), Vec::new());
     for i in 0..xs.len() {
         let label_value = at(&labels, i);
         let type_value = at(&types, i);
@@ -625,24 +990,39 @@ fn rows(
             continue;
         }
         let raw = [xs.get(i), ys.get(i), zs.get(i)].map(|v| v.expect("one loop"));
-        if raw.iter().all(|v| v.is_placeholder()) {
+        if raw.iter().any(|v| v.is_placeholder()) {
             placeholders += 1;
             continue;
         }
-        let mut position = [0.0; 3];
+        let mut coordinates = [0.0; 3];
+        let mut precision = [0.0; 3];
         for (axis, value) in raw.iter().enumerate() {
-            position[axis] = match number(value) {
-                Some(Ok(v)) => snap_thirds(v, options.frac_tolerance),
-                _ => {
-                    return Err(Error::cif(format!(
-                        "{label}: coordinate {:?} is not a number",
-                        value.text
-                    )))
-                }
+            let Some(Ok(coordinate)) = measured(value) else {
+                return Err(Error::cif(format!(
+                    "{label}: coordinate {:?} is not a number",
+                    value.text
+                )));
             };
+            coordinates[axis] = coordinate.value;
+            precision[axis] = coordinate.precision();
         }
-        let occupancy = match at(&occupancies, i).map(number) {
-            None | Some(None) => 1.0,
+        if let Some((matrix, vector)) = &cartesian {
+            coordinates = [0, 1, 2]
+                .map(|r| (0..3).map(|c| matrix[r][c] * coordinates[c]).sum::<f64>() + vector[r]);
+            precision = [0, 1, 2].map(|r| {
+                (0..3)
+                    .map(|c| matrix[r][c].abs() * precision[c])
+                    .sum::<f64>()
+            });
+            if !coordinates.iter().chain(&precision).all(|v| v.is_finite()) {
+                return Err(Error::cif(format!(
+                    "{label}: its Cartesian coordinates give no finite fractional position"
+                )));
+            }
+        }
+        let position = coordinates.map(|v| snap_thirds(v, options.frac_tolerance));
+        let occupancy = match at(&occupancies, i).map(measured) {
+            None | Some(None) => Measured::exact(1.0),
             Some(Some(Ok(v))) => v,
             Some(Some(Err(()))) => {
                 return Err(Error::cif(format!(
@@ -651,20 +1031,35 @@ fn rows(
                 )))
             }
         };
-        if !(occupancy > 0.0) {
+        if !(occupancy.value > 0.0) {
             empty.push(label);
             continue;
         }
-        let raw_symbol = type_value.or(label_value).map_or("", |v| v.text.as_ref());
-        let unknown = || Error::cif(format!("{label}: {raw_symbol:?} names no element"));
-        let (symbol, is_pseudo) = element_symbol(raw_symbol).ok_or_else(unknown)?;
-        let element = Element::from_symbol(&symbol).map_err(|_| unknown())?;
-        if is_pseudo {
-            pseudo.push(format!("{label} ({raw_symbol} as {symbol})"));
-        }
+        let code = type_value.or(label_value).map_or("", |v| v.text.as_ref());
+        let group = water_oxygen(code)
+            .map(|oxygen| vec![oxygen])
+            .or_else(|| type_value.and_then(|v| group_elements(&v.text)));
+        let element = if let Some(group) = group {
+            let element = *group.iter().find(|e| e.z() != 1).unwrap_or(&group[0]);
+            groups.push(format!("{label} ({code} as {})", element.symbol()));
+            element
+        } else {
+            match element_readings(code)[..] {
+                [element] => element,
+                [two, one] => {
+                    let label_text = type_value.and(label_value).map(|v| v.text.as_ref());
+                    let element = settle_element([two, one], label_text, formula);
+                    if element == one {
+                        settled.push(format!("{label} ({code} as {})", one.symbol()));
+                    }
+                    element
+                }
+                _ => return Err(Error::cif(format!("{label}: {code:?} names no element"))),
+            }
+        };
         let oxidation = {
-            let base = oxidation.get(&symbol).copied().unwrap_or(0.0);
-            oxidation.get(raw_symbol).copied().unwrap_or(base)
+            let base = oxidation.get(element.symbol()).copied().unwrap_or(0.0);
+            oxidation.get(code).copied().unwrap_or(base)
         };
         // U, else B/8π², else U_eq from the anisotropic displacement.
         let given = [
@@ -702,13 +1097,16 @@ fn rows(
                 .strip_prefix('-')
                 .is_some_and(|group| !group.is_empty())
         });
+        let width = widths.get(&label).copied();
         rows.push(Row {
             label,
             element,
             oxidation,
             occupancy,
+            width,
             u_iso: u,
             position,
+            position_precision: precision,
             site_multiplicity: count(&site_multiplicities),
             multiplicity: count(&multiplicities),
             site_symmetry_order: count(&orders),
@@ -720,7 +1118,7 @@ fn rows(
     if placeholders > 0 {
         diagnostics.push(Diagnostic::new(
             DiagnosticKind::PlaceholderRow,
-            format!("{placeholders} atom row(s) list only placeholder coordinates and are skipped"),
+            format!("{placeholders} atom row(s) give a placeholder (? or .) for a coordinate and are skipped"),
         ));
     }
     let mut report = |kind, items: &[String], what: &str| {
@@ -740,8 +1138,13 @@ fn rows(
     );
     report(
         DiagnosticKind::PseudoAtom,
-        &pseudo,
-        "pseudo-atoms for groups, read as one atom",
+        &groups,
+        "groups read as one atom: type symbols written as the group's formula as its first atom other than hydrogen, and Wat (water) as its oxygen",
+    );
+    report(
+        DiagnosticKind::AmbiguousElement,
+        &settled,
+        "codes whose first two letters, the second a capital, name one element and whose first letter another; read as the first letter, which the row's label or the file's formula names",
     );
     report(
         DiagnosticKind::IgnoredDisplacement,
@@ -771,6 +1174,43 @@ struct Assembly {
     /// their listed site-symmetry order gives, or whose listed order gives
     /// none.
     multiplicity_mismatches: usize,
+    /// Whether a row repeating a partly present atom of its site fills it
+    /// past 1 (see [`Repeats`]).
+    overfilling: bool,
+    /// The cell's contents read, each amount with its precision, the sum of
+    /// its occupancies' (see [`Spread`]).
+    contents: Contents,
+}
+
+/// How the reading settles what a file can leave open about its
+/// occupancies (see [`assemble`]).
+#[derive(Clone, Copy)]
+struct Reading {
+    repeats: Repeats,
+    occupancies: Occupancies,
+}
+
+/// How rows are read that repeat a partly present atom their site already
+/// holds, species and occupancy alike, where adding one would fill its site
+/// past 1 by more than the CIF dictionary allows, which a listing partly
+/// expanded makes: added, as rows on one position are, the site then scaled
+/// to a full one; or every such row read once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repeats {
+    Added,
+    ReadOnce,
+}
+
+/// How the occupancies are read of a modulated structure's atoms that are
+/// present over only part of the modulation, by a crenel or sawtooth
+/// function: as listed, the fraction of the atom at its site by the core
+/// dictionary; or times the function's width, where the file lists the
+/// occupancy the atom has where it is present. The modulated-structure
+/// dictionary does not say which, and files are written both ways.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Occupancies {
+    Listed,
+    TimesWidth,
 }
 
 /// Cartesian length of a fractional displacement, across cell boundaries.
@@ -784,89 +1224,191 @@ fn distance(lattice: &Lattice, a: [f64; 3], b: [f64; 3]) -> f64 {
     )
 }
 
-/// A site in the making: its first row, and the species the rows on its
-/// position add up to.
+/// How far an occupancy can lie from the one read: its variance, the square
+/// of its standard uncertainty, and its precision (see
+/// [`Measured::precision`]), of a sum of occupancies the sums of theirs.
+#[derive(Clone, Copy)]
+struct Spread {
+    variance: f64,
+    precision: f64,
+}
+
+impl std::ops::AddAssign for Spread {
+    fn add_assign(&mut self, other: Spread) {
+        self.variance += other.variance;
+        self.precision += other.precision;
+    }
+}
+
+/// A site in the making: its first row, the species the rows on its
+/// position add up to, the spread of each species' occupancy, and the
+/// occupancies of the rows each species adds up.
 struct Draft<'r> {
     row: &'r Row,
     occupants: Vec<Occupant>,
+    spreads: Vec<Spread>,
+    row_occupancies: Vec<Vec<f64>>,
 }
 
 /// Species joining a site by the rules for rows on one position: a species
 /// the site holds already adds its occupancy, except that a row repeats the
 /// site's atom when the listing is already expanded and the row lies at a
-/// symmetry image, or when adding it would fill the site past the occupancy
-/// tolerance with an equal occupancy. The rows read once are kept to report.
+/// symmetry image, or when the row and the site's atom are full (a site
+/// cannot hold two full atoms), and rows repeating an earlier row of their
+/// site, species and occupancy alike, where its atom is partly present, are
+/// read as `repeats` says. The rows of each kind are kept to report.
 struct Joining {
     fully_expanded: bool,
-    occupancy_tolerance: f64,
+    repeats: Repeats,
     listed_again: Vec<String>,
-    overfilling: Vec<String>,
+    full_again: Vec<String>,
+    repeating: Vec<String>,
+    overfilling: bool,
 }
 
 impl Joining {
-    /// Add `occupant`, on the site through a symmetry image when `image`.
-    fn add(&mut self, occupants: &mut Vec<Occupant>, occupant: Occupant, image: bool) {
-        let total: f64 = occupants.iter().map(|o| o.occupancy).sum();
-        let Some(same) = occupants
-            .iter_mut()
-            .find(|o| o.element == occupant.element && o.oxidation == occupant.oxidation)
-        else {
-            occupants.push(occupant);
+    /// Add `occupant`, whose occupancy has the spread `spread`, to `draft`,
+    /// on its site through a symmetry image when `image`.
+    fn add(&mut self, draft: &mut Draft<'_>, occupant: Occupant, spread: Spread, image: bool) {
+        let same = draft
+            .occupants
+            .iter()
+            .position(|o| o.element == occupant.element && o.oxidation == occupant.oxidation);
+        let Some(k) = same else {
+            draft.row_occupancies.push(vec![occupant.occupancy]);
+            draft.occupants.push(occupant);
+            draft.spreads.push(spread);
             return;
         };
         if image && self.fully_expanded {
             self.listed_again.push(occupant.label);
-        } else if total + occupant.occupancy > self.occupancy_tolerance + 1e-9
-            && (same.occupancy - occupant.occupancy).abs() <= 1e-3
-        {
-            self.overfilling.push(occupant.label);
-        } else {
-            same.occupancy += occupant.occupancy;
+            return;
         }
+        let total = draft.occupants.iter().map(|o| o.occupancy).sum::<f64>() + occupant.occupancy;
+        let variance = draft.spreads.iter().map(|s| s.variance).sum::<f64>() + spread.variance;
+        let uncertainty = variance.sqrt();
+        if draft.row_occupancies[k].contains(&occupant.occupancy) {
+            if significantly_overfull(total, uncertainty) {
+                if occupant.occupancy >= 1.0 {
+                    self.full_again.push(occupant.label);
+                    return;
+                }
+                self.overfilling = true;
+            }
+            self.repeating.push(occupant.label.clone());
+            if self.repeats == Repeats::ReadOnce {
+                return;
+            }
+        }
+        draft.row_occupancies[k].push(occupant.occupancy);
+        draft.occupants[k].occupancy += occupant.occupancy;
+        draft.spreads[k] += spread;
     }
 }
 
-/// Rows merged into sites and expanded into atoms with `operations`.
+/// Rows merged into sites and expanded into atoms with `operations`. What
+/// the file leaves open about its occupancies is read the way nearest the
+/// cell's declared contents of those that agree with them (see
+/// [`departure`]), the first in this order on a tie; where none agrees, or
+/// the file declares none, the first: rows repeating an atom of their site
+/// added and modulated atoms' occupancies as listed.
 fn assemble(
     rows: &[Row],
     operations: &[SymOp],
     lattice: &Lattice,
     options: &CifOptions,
-    declared: Option<&[(Element, f64)]>,
-) -> Result<Assembly, Error> {
+    declared: Option<&Contents>,
+) -> Assembly {
+    let first = Reading {
+        repeats: Repeats::Added,
+        occupancies: Occupancies::Listed,
+    };
+    let Some(contents) = declared else {
+        return assemble_as(first, rows, operations, lattice, options, declared);
+    };
+    let modulated = rows.iter().any(|row| row.width.is_some());
+    let mut readings: Vec<(u64, Assembly)> = Vec::new();
+    for occupancies in [Occupancies::Listed, Occupancies::TimesWidth] {
+        if occupancies == Occupancies::TimesWidth && !modulated {
+            break;
+        }
+        for repeats in [Repeats::Added, Repeats::ReadOnce] {
+            let reading = Reading {
+                repeats,
+                occupancies,
+            };
+            let assembly = assemble_as(reading, rows, operations, lattice, options, declared);
+            let overfilling = assembly.overfilling;
+            readings.push((nearness(departure(&assembly.contents, contents)), assembly));
+            if !overfilling {
+                // No repeat contradicts the plain reading.
+                break;
+            }
+        }
+    }
+    let nearest = (0..readings.len())
+        .min_by_key(|&i| (readings[i].0, i))
+        .expect("the first way is always read");
+    readings.swap_remove(nearest).1
+}
+
+/// Rows merged into sites, the file's open occupancies read as `reading`
+/// says, and expanded into atoms with `operations`.
+fn assemble_as(
+    reading: Reading,
+    rows: &[Row],
+    operations: &[SymOp],
+    lattice: &Lattice,
+    options: &CifOptions,
+    declared: Option<&Contents>,
+) -> Assembly {
     let mut diagnostics = Vec::new();
     let images = moving(operations);
 
     // Rows on one position, directly or through symmetry, make one site, and
-    // rows of one species add their occupancies: a
-    // pair of half atoms at mirror images is one full atom at each. A row
-    // instead repeats its site's atom when the listing is already expanded,
-    // or when adding it would fill the site past the tolerance with an equal
-    // occupancy.
+    // rows of one species add their occupancies: a pair of half atoms at
+    // mirror images is one full atom at each. A row instead repeats its
+    // site's atom when the listing is already expanded, and rows repeating
+    // an atom of their site are read as `repeats` says.
     let (expanded, closed) = listing_fit(rows, operations, options.site_tolerance);
     let mut joining = Joining {
         fully_expanded: expanded && closed,
-        occupancy_tolerance: options.occupancy_tolerance,
+        repeats: reading.repeats,
         listed_again: Vec::new(),
-        overfilling: Vec::new(),
+        full_again: Vec::new(),
+        repeating: Vec::new(),
+        overfilling: false,
     };
     let mut drafts: Vec<Draft> = Vec::new();
     let mut grid = Grid::new(options.site_tolerance);
     for row in rows {
+        let width = match (reading.occupancies, row.width) {
+            (Occupancies::TimesWidth, Some(width)) => width,
+            _ => Measured::exact(1.0),
+        };
+        let occupancy = row.occupancy;
         let occupant = Occupant {
             label: row.label.clone(),
             element: row.element,
             oxidation: row.oxidation,
-            occupancy: row.occupancy,
+            occupancy: occupancy.value * width.value,
             u_iso: row.u_iso,
         };
+        // A product's uncertainty from its factors', to first order.
+        let spread = Spread {
+            variance: (occupancy.uncertainty * width.value).powi(2)
+                + (occupancy.value * width.uncertainty).powi(2),
+            precision: occupancy.precision() * width.value + occupancy.value * width.precision(),
+        };
         match grid.site_of(&images, row.position) {
-            Some((j, image)) => joining.add(&mut drafts[j].occupants, occupant, image),
+            Some((j, image)) => joining.add(&mut drafts[j], occupant, spread, image),
             None => {
                 grid.insert(row.position);
                 drafts.push(Draft {
                     row,
+                    row_occupancies: vec![vec![occupant.occupancy]],
                     occupants: vec![occupant],
+                    spreads: vec![spread],
                 });
             }
         }
@@ -881,7 +1423,7 @@ fn assemble(
     // above. How a site merged away was placed stays reported.
     let (mut merged, mut placed_before, mut far_before) = (Vec::new(), Vec::new(), Vec::new());
     let placement = loop {
-        let mut placement = place(&drafts, operations, lattice, options, declared)?;
+        let mut placement = place(&drafts, operations, lattice, options, declared);
         let moved = drafts.iter().zip(&placement.sites).any(|(draft, site)| {
             site.position != draft.row.position || !site.position.into_iter().all(reads_back)
         });
@@ -900,8 +1442,10 @@ fn assemble(
             ));
             placed_before.extend(placement.open[k].take());
             far_before.extend(placement.far[k].take());
-            for occupant in std::mem::take(&mut drafts[k].occupants) {
-                joining.add(&mut drafts[j].occupants, occupant, image);
+            let occupants = std::mem::take(&mut drafts[k].occupants);
+            let spreads = std::mem::take(&mut drafts[k].spreads);
+            for (occupant, spread) in occupants.into_iter().zip(spreads) {
+                joining.add(&mut drafts[j], occupant, spread, image);
             }
         }
         drafts.retain(|draft| !draft.occupants.is_empty());
@@ -915,13 +1459,41 @@ fn assemble(
             ),
         ));
     }
-    if !joining.overfilling.is_empty() {
+    if !joining.full_again.is_empty() {
         diagnostics.push(Diagnostic::new(
             DiagnosticKind::RepeatedAtom,
             format!(
-                "{}: rows repeating an atom of their site, whose occupancies would otherwise add up to more than {}; each atom is read once",
-                some_of(&joining.overfilling),
-                options.occupancy_tolerance
+                "{}: rows repeating a full atom of their site, which cannot hold two; each atom is read once",
+                some_of(&joining.full_again)
+            ),
+        ));
+    }
+    let partly_present: Vec<String> = rows
+        .iter()
+        .filter(|row| row.width.is_some())
+        .map(|row| row.label.clone())
+        .collect();
+    if !partly_present.is_empty() {
+        let how = match reading.occupancies {
+            Occupancies::Listed => "as listed",
+            Occupancies::TimesWidth => {
+                "as listed times the width, as the cell's declared contents hold them"
+            }
+        };
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::IgnoredModulation,
+            format!(
+                "{}: atoms present over part of the modulation, by a crenel or sawtooth function; their occupancies are read {how}",
+                some_of(&partly_present)
+            ),
+        ));
+    }
+    if reading.repeats == Repeats::ReadOnce {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::RepeatedAtom,
+            format!(
+                "{}: rows repeating a partly present atom of their site, occupancy and all, some filling it past 1 by more than three standard uncertainties; each atom is read once, as the cell's declared contents hold them",
+                some_of(&joining.repeating)
             ),
         ));
     }
@@ -938,6 +1510,7 @@ fn assemble(
     let Placement {
         sites,
         listed,
+        precisions,
         overfull,
         open,
         far,
@@ -956,15 +1529,16 @@ fn assemble(
             ),
         ));
     }
-    let (mut settled_by_contents, mut read_by_distance) = (Vec::new(), Vec::new());
+    let (mut settled_by_contents, mut read_by_precision) = (Vec::new(), Vec::new());
     for (by_contents, entry) in placed_before.into_iter().chain(open.into_iter().flatten()) {
         if by_contents {
             settled_by_contents.push(entry);
         } else {
-            read_by_distance.push(entry);
+            read_by_precision.push(entry);
         }
     }
     let mut atoms = Vec::new();
+    let mut contents = Contents::default();
     let mut multiplicity_mismatches = Vec::new();
     for (k, (site, listed)) in sites.iter().zip(listed).enumerate() {
         let images = orbit(operations, site.position);
@@ -973,18 +1547,30 @@ fn assemble(
             site: k,
             position: image,
         }));
+        for (o, precision) in site.occupants.iter().zip(&precisions[k]) {
+            let entry = contents.entry(o.element.z()).or_insert((0.0, 0.0));
+            entry.0 += size as f64 * o.occupancy;
+            entry.1 += size as f64 * precision;
+        }
         if let Some(entry) = listed.and_then(|listed| listed.mismatch(size, operations.len())) {
             multiplicity_mismatches.push(format!("{} ({entry})", site.label));
         }
     }
-    if !overfull.is_empty() {
-        diagnostics.push(Diagnostic::new(
-            DiagnosticKind::OverfullSite,
-            format!(
-                "{}: occupancies add up to more than 1; scaled to a full site",
-                some_of(&overfull)
-            ),
-        ));
+    for (within, how) in [(false, ""), (true, ", within three standard uncertainties")] {
+        let entries: Vec<String> = overfull
+            .iter()
+            .filter(|(_, w)| *w == within)
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        if !entries.is_empty() {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticKind::OverfullSite,
+                format!(
+                    "{}: occupancies add up to more than 1{how}; scaled to a full site",
+                    some_of(&entries)
+                ),
+            ));
+        }
     }
     if !settled_by_contents.is_empty() {
         diagnostics.push(Diagnostic::new(
@@ -995,7 +1581,7 @@ fn assemble(
             ),
         ));
     }
-    if !read_by_distance.is_empty() {
+    if !read_by_precision.is_empty() {
         let unsettled = if declared.is_some() {
             " and the declared contents do not settle"
         } else {
@@ -1004,8 +1590,8 @@ fn assemble(
         diagnostics.push(Diagnostic::new(
             DiagnosticKind::AmbiguousSpecialPosition,
             format!(
-                "partly occupied sites near a special position, which the file does not place on it or off it{unsettled}, read by their distance from it ({ROUNDING_DISTANCE} Å): {}",
-                some_of(&read_by_distance)
+                "partly occupied sites near a special position, which the file does not place on it or off it{unsettled}, read on it where their listed coordinates lie within their precision of it, else split around it: {}",
+                some_of(&read_by_precision)
             ),
         ));
     }
@@ -1028,13 +1614,15 @@ fn assemble(
             ),
         ));
     }
-    Ok(Assembly {
+    Assembly {
         sites,
         atoms,
         diagnostics,
         collisions,
         multiplicity_mismatches: multiplicity_mismatches.len(),
-    })
+        overfilling: joining.overfilling,
+        contents,
+    }
 }
 
 /// Each site on the position of an earlier one, up to symmetry, with that
@@ -1099,9 +1687,14 @@ impl Listed {
 /// The sites as the reading places them, and what it reports.
 struct Placement {
     sites: Vec<Site>,
+    /// The precision of each site's occupancies, in the order of its
+    /// occupants (see [`Spread`]).
+    precisions: Vec<Vec<f64>>,
     /// What each site's row lists of its orbit.
     listed: Vec<Option<Listed>>,
-    overfull: Vec<String>,
+    /// The report's entry for each site whose occupancies add up to more
+    /// than 1, and whether by no more than three standard uncertainties.
+    overfull: Vec<(String, bool)>,
     /// For each site the file places neither on its special position nor off
     /// it, whether the declared contents settled it (else the distance), and
     /// the report's entry.
@@ -1113,15 +1706,15 @@ struct Placement {
 }
 
 /// Each site placed by the rules of §6: its occupancies, scaled to a full
-/// site where they add up to a little more than 1, and its position, on its
+/// site where they add up to more than 1, and its position, on its
 /// special position or split around it.
 fn place(
     drafts: &[Draft<'_>],
     operations: &[SymOp],
     lattice: &Lattice,
     options: &CifOptions,
-    declared: Option<&[(Element, f64)]>,
-) -> Result<Placement, Error> {
+    declared: Option<&Contents>,
+) -> Placement {
     // Each site's exact position (images within the site tolerance merged
     // onto their mean) with its stabilizers: the operations fixing it there,
     // to the tolerance its orbit is expanded with, and those bringing an
@@ -1188,18 +1781,23 @@ fn place(
 
     // Each site's position: settled by the rules below, or left open between
     // the special position and the split around it, for the cell's declared
-    // contents and then the distance to settle.
+    // contents and then the precision of its listed position to settle.
     enum Reading {
         Settled([f64; 3]),
         Open {
             exact: [f64; 3],
             snapped: [f64; 3],
+            /// How far the special position lies, in Å, for the report.
             offset: f64,
+            /// Whether the listed position is on the special position to
+            /// its precision: no coordinate further from it than its own.
+            within_precision: bool,
         },
     }
     struct Prepared {
         label: String,
         occupants: Vec<Occupant>,
+        precisions: Vec<f64>,
         total: f64,
         listed: Option<Listed>,
         reading: Reading,
@@ -1210,17 +1808,15 @@ fn place(
     for (k, draft) in drafts.iter().enumerate() {
         let label = draft.row.label.clone();
         let mut occupants = draft.occupants.clone();
+        let mut precisions: Vec<f64> = draft.spreads.iter().map(|s| s.precision).collect();
         let total: f64 = occupants.iter().map(|o| o.occupancy).sum();
-        if total > options.occupancy_tolerance + 1e-9 {
-            return Err(Error::cif(format!(
-                "site {label}: occupancies add up to {total}, more than {}",
-                options.occupancy_tolerance
-            )));
-        }
         if total > 1.0 + OCCUPANCY_ROUNDING {
-            overfull.push(format!("{label} ({total:.4})"));
-            for o in &mut occupants {
+            let uncertainty = draft.spreads.iter().map(|s| s.variance).sum::<f64>().sqrt();
+            let allowed = !significantly_overfull(total, uncertainty);
+            overfull.push((format!("{label} ({total:.4})"), allowed));
+            for (o, precision) in occupants.iter_mut().zip(&mut precisions) {
                 o.occupancy /= total;
+                *precision /= total;
             }
         }
         let total = total.min(1.0);
@@ -1238,7 +1834,7 @@ fn place(
         // within the special-position distance apart while they hold more
         // than one atom: there the site is one atom on its special position.
         // A site the file says nothing of stays open for the declared
-        // contents, then the distance.
+        // contents, then the precision of its listed position.
         let (exact, same, near, _) = stabilizers[k];
         let snapped = (near > same).then(|| {
             snap_to_special_position(
@@ -1324,6 +1920,10 @@ fn place(
                     exact,
                     snapped,
                     offset: distance(lattice, exact, snapped),
+                    within_precision: (0..3).all(|a| {
+                        let d = snapped[a] - exact[a];
+                        (d - d.round()).abs() <= draft.row.position_precision[a]
+                    }),
                 },
                 None,
             ),
@@ -1332,6 +1932,7 @@ fn place(
         prepared.push(Prepared {
             label,
             occupants,
+            precisions,
             total,
             listed: listed.or_else(|| draft.row.site_symmetry_order.map(Listed::Order)),
             reading,
@@ -1339,8 +1940,9 @@ fn place(
         });
     }
 
-    // Open sites: the cell's declared contents settle those on which every
-    // reading holding them agrees; the distance settles the rest.
+    // Open sites: the cell's declared contents settle those on which the
+    // readings nearest them agree; the precision of the listed position
+    // settles the rest.
     let open: Vec<usize> = prepared
         .iter()
         .enumerate()
@@ -1349,12 +1951,14 @@ fn place(
         .collect();
     let by_contents: Vec<Option<bool>> = match declared {
         Some(declared) if !open.is_empty() => {
-            let mut settled: FxHashMap<u8, f64> = FxHashMap::default();
+            let mut settled = Contents::default();
             for p in &prepared {
                 if let Reading::Settled(position) = p.reading {
                     let size = orbit(operations, position).len() as f64;
-                    for o in &p.occupants {
-                        *settled.entry(o.element.z()).or_insert(0.0) += size * o.occupancy;
+                    for (o, precision) in p.occupants.iter().zip(&p.precisions) {
+                        let entry = settled.entry(o.element.z()).or_insert((0.0, 0.0));
+                        entry.0 += size * o.occupancy;
+                        entry.1 += size * precision;
                     }
                 }
             }
@@ -1364,21 +1968,25 @@ fn place(
                     let Reading::Open {
                         exact,
                         snapped,
-                        offset,
+                        within_precision,
+                        ..
                     } = prepared[i].reading
                     else {
                         unreachable!("open sites are open")
                     };
-                    let contents = |position: [f64; 3]| -> Vec<(u8, f64)> {
+                    let contents = |position: [f64; 3]| -> Vec<(u8, (f64, f64))> {
                         let size = orbit(operations, position).len() as f64;
                         prepared[i]
                             .occupants
                             .iter()
-                            .map(|o| (o.element.z(), size * o.occupancy))
+                            .zip(&prepared[i].precisions)
+                            .map(|(o, precision)| {
+                                (o.element.z(), (size * o.occupancy, size * precision))
+                            })
                             .collect()
                     };
                     OpenSite {
-                        on_by_distance: offset < ROUNDING_DISTANCE,
+                        on_by_precision: within_precision,
                         split: contents(exact),
                         on: contents(snapped),
                     }
@@ -1390,6 +1998,7 @@ fn place(
     };
 
     let mut sites = Vec::with_capacity(prepared.len());
+    let mut precisions = Vec::with_capacity(prepared.len());
     let mut listed = Vec::with_capacity(prepared.len());
     let mut open_readings = Vec::with_capacity(prepared.len());
     let mut far = Vec::with_capacity(prepared.len());
@@ -1401,10 +2010,11 @@ fn place(
                 exact,
                 snapped,
                 offset,
+                within_precision,
             } => {
                 let settled = by_contents[next_open];
                 next_open += 1;
-                let on = settled.unwrap_or(offset < ROUNDING_DISTANCE);
+                let on = settled.unwrap_or(within_precision);
                 let entry = format!(
                     "{} (occupancy {}, {offset:.3} Å from it) {}",
                     p.label,
@@ -1416,6 +2026,7 @@ fn place(
             }
         };
         listed.push(p.listed);
+        precisions.push(p.precisions);
         open_readings.push(open_reading);
         far.push(p.far);
         sites.push(Site {
@@ -1424,68 +2035,76 @@ fn place(
             occupants: p.occupants,
         });
     }
-    Ok(Placement {
+    Placement {
         sites,
+        precisions,
         listed,
         overfull,
         open: open_readings,
         far,
-    })
+    }
 }
 
 /// A partly occupied site near a special position that the file does not
-/// place: what it adds to the cell, by atomic number, read on the position
-/// (`on`) or split around it (`split`), and which way its distance reads it.
+/// place: what it adds to the cell, by atomic number with its precision,
+/// read on the position (`on`) or split around it (`split`), and which way
+/// the precision of its listed position reads it.
 struct OpenSite {
-    on_by_distance: bool,
-    split: Vec<(u8, f64)>,
-    on: Vec<(u8, f64)>,
+    on_by_precision: bool,
+    split: Vec<(u8, (f64, f64))>,
+    on: Vec<(u8, (f64, f64))>,
 }
 
 /// Open sites settled jointly by the declared contents, at most.
 const JOINT_LIMIT: usize = 16;
 
 /// Which open sites the cell's declared contents settle: `Some(on)` where
-/// every combination of readings that holds the declared amount of each
-/// element involved (within `matches_declared`'s tolerance, the settled
-/// sites' contents `settled` included) agrees on the site, `None` where no
-/// combination holds them or they disagree. Up to `JOINT_LIMIT` sites are
-/// settled jointly; beyond that each site is settled alone, the others read
-/// by their distance.
+/// the combinations of readings nearest the declared amounts of the
+/// elements involved, of those that agree with them (see [`departure`], the
+/// settled sites' contents `settled` included), agree on the site; `None`
+/// where no combination agrees or the nearest disagree. Up to `JOINT_LIMIT`
+/// sites are settled jointly; beyond that each site is settled alone, the
+/// others read by the precision of their listed positions, and the sites so
+/// settled stand only where together they agree with the declared amounts
+/// at least as nearly as the precision's reading.
 fn settle_open_sites(
     sites: &[OpenSite],
-    settled: &FxHashMap<u8, f64>,
-    declared: &[(Element, f64)],
+    settled: &Contents,
+    declared: &Contents,
 ) -> Vec<Option<bool>> {
-    let mut wanted: FxHashMap<u8, f64> = FxHashMap::default();
-    for (element, amount) in declared {
-        *wanted.entry(element.z()).or_insert(0.0) += amount;
-    }
     let mut involved: Vec<u8> = sites
         .iter()
         .flat_map(|s| s.split.iter().chain(&s.on).map(|c| c.0))
         .collect();
     involved.sort_unstable();
     involved.dedup();
-    let holds = |on: &dyn Fn(usize) -> bool| {
-        involved.iter().all(|z| {
-            let mut have = settled.get(z).copied().unwrap_or(0.0);
+    // How near the declared contents of the elements involved the cell
+    // comes with each open site read as `on` says (see [`nearness`]).
+    let nearness_with = |on: &dyn Fn(usize) -> bool| {
+        let departure = involved.iter().try_fold(0.0, |sum, z| {
+            let (mut have, mut spread) = settled.get(z).copied().unwrap_or_default();
             for (i, site) in sites.iter().enumerate() {
                 let contents = if on(i) { &site.on } else { &site.split };
-                have += contents
-                    .iter()
-                    .filter(|c| c.0 == *z)
-                    .map(|c| c.1)
-                    .sum::<f64>();
+                for (element, (amount, precision)) in contents {
+                    if element == z {
+                        have += amount;
+                        spread += precision;
+                    }
+                }
             }
-            let want = wanted.get(z).copied().unwrap_or(0.0);
-            (have - want).abs() <= (0.015 * want).max(0.05)
-        })
+            let off = off_by((have, spread), declared.get(z).copied().unwrap_or_default())?;
+            Some(sum + off)
+        });
+        nearness(departure)
     };
     let n = sites.len();
     if n <= JOINT_LIMIT {
+        let keys: Vec<u64> = (0..1u32 << n)
+            .map(|mask| nearness_with(&|i| mask >> i & 1 == 1))
+            .collect();
+        let nearest = keys.iter().copied().min().unwrap_or(u64::MAX);
         let fitting: Vec<u32> = (0..1u32 << n)
-            .filter(|&mask| holds(&|i| mask >> i & 1 == 1))
+            .filter(|&mask| nearest != u64::MAX && keys[mask as usize] == nearest)
             .collect();
         (0..n)
             .map(|i| {
@@ -1497,24 +2116,28 @@ fn settle_open_sites(
             })
             .collect()
     } else {
-        (0..n)
+        let alone: Vec<Option<bool>> = (0..n)
             .map(|i| {
-                let fits = |on_i: bool| {
-                    holds(&|j| {
+                let key = |on_i: bool| {
+                    nearness_with(&|j| {
                         if j == i {
                             on_i
                         } else {
-                            sites[j].on_by_distance
+                            sites[j].on_by_precision
                         }
                     })
                 };
-                match (fits(true), fits(false)) {
-                    (true, false) => Some(true),
-                    (false, true) => Some(false),
-                    _ => None,
-                }
+                let (on, split) = (key(true), key(false));
+                (on != split).then_some(on < split)
             })
-            .collect()
+            .collect();
+        let together = nearness_with(&|j| alone[j].unwrap_or(sites[j].on_by_precision));
+        let by_precision = nearness_with(&|j| sites[j].on_by_precision);
+        if together != u64::MAX && together <= by_precision {
+            alone
+        } else {
+            vec![None; n]
+        }
     }
 }
 
@@ -1593,41 +2216,6 @@ fn collisions(
 // ---------------------------------------------------------------------------
 // Settings the file leaves open.
 
-/// The axes a cell is set on, when its shape says: `"R"` for rhombohedral,
-/// `"H"` for hexagonal.
-fn cell_axes(cell: &CellParameters) -> Option<&'static str> {
-    let same_length = |x: f64, y: f64| (x - y).abs() <= 1e-3 * x.max(y);
-    let same_angle = |x: f64, y: f64| (x - y).abs() <= 0.01;
-    if same_length(cell.a, cell.b)
-        && same_length(cell.b, cell.c)
-        && same_angle(cell.alpha, cell.beta)
-        && same_angle(cell.beta, cell.gamma)
-        && !same_angle(cell.alpha, 90.0)
-    {
-        Some("R")
-    } else if same_length(cell.a, cell.b)
-        && same_angle(cell.alpha, 90.0)
-        && same_angle(cell.beta, 90.0)
-        && same_angle(cell.gamma, 120.0)
-    {
-        Some("H")
-    } else {
-        None
-    }
-}
-
-/// The unique axis of a monoclinic cell, 0, 1 or 2 for a, b or c: the one
-/// axis whose angle is not 90°. `None` when no angle is, or several are.
-fn unique_axis(cell: &CellParameters) -> Option<usize> {
-    let oblique = |x: f64| (x - 90.0).abs() > 0.01;
-    match (oblique(cell.alpha), oblique(cell.beta), oblique(cell.gamma)) {
-        (true, false, false) => Some(0),
-        (false, true, false) => Some(1),
-        (false, false, true) => Some(2),
-        _ => None,
-    }
-}
-
 /// Whether some row lies at a symmetry image of another row's position (the
 /// listing is already expanded), and whether every image of every row lies
 /// on a row.
@@ -1651,88 +2239,78 @@ fn listing_fit(rows: &[Row], operations: &[SymOp], tolerance: f64) -> (bool, boo
     (expanded, closed)
 }
 
-/// Pick, among the settings the space-group names admit, the one the atoms
-/// fit: a listing already expanded fits only its own setting; otherwise the
-/// setting with no atoms on top of each other and orbits matching the listed
-/// multiplicities; then the one holding the cell's declared contents
-/// (`declared`, the formula times Z); then the one the cell's axes or unique
-/// axis call for, the one the file names (by Hall symbol or with its origin
-/// choice or axes), and the reference setting. The choice is
-/// reported.
+/// Pick, among the settings the space-group names admit, the one the cell
+/// and the atoms fit, with its operations: the cell must have the symmetry
+/// of the setting (see [`symmetric_cell`]); then a listing already expanded
+/// fits only its own setting; otherwise the setting with no atoms on top of
+/// each other and orbits matching the listed multiplicities; then the one
+/// nearest the cell's declared contents (`declared`, the formula times Z)
+/// of those that agree with them (see [`departure`]); then the one whose
+/// symmetry the cell has to its precision, the one the
+/// file names (by Hall symbol or with its origin choice or axes), and the
+/// reference setting. A choice among several is reported.
 #[allow(clippy::too_many_arguments)]
 fn settle(
     rows: &[Row],
-    cell: &CellParameters,
-    lattice: &Lattice,
+    written: &WrittenCell,
     options: &CifOptions,
-    declared: Option<&[(Element, f64)]>,
+    declared: Option<&Contents>,
     tag: &str,
     value: &str,
     candidates: Vec<Candidate>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Result<(Candidate, Assembly), Error> {
-    if candidates.len() == 1 {
-        let candidate = candidates.into_iter().next().expect("one candidate");
-        let assembly = assemble(rows, &candidate.operations, lattice, options, declared)?;
-        return Ok((candidate, assembly));
-    }
-    let axes = cell_axes(cell);
-    let unique = unique_axis(cell);
-    type Score = (
-        bool,
-        bool,
-        usize,
-        usize,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        usize,
-    );
-    let mut scored: Vec<(Score, Candidate, Assembly)> = Vec::new();
-    let mut first_error = None;
+) -> Result<(Vec<SymOp>, Settled), Error> {
     let names: Vec<&str> = candidates.iter().map(|c| c.setting.name).collect();
-    for (index, candidate) in candidates.into_iter().enumerate() {
-        let assembly = match assemble(rows, &candidate.operations, lattice, options, declared) {
-            Ok(assembly) => assembly,
-            Err(e) => {
-                first_error.get_or_insert(e);
-                continue;
+    let mut fitting = Vec::with_capacity(candidates.len());
+    let mut misfit = None;
+    for candidate in candidates {
+        match symmetric_cell(&candidate.operations, &written.parameters) {
+            Ok(cell) => fitting.push((candidate, cell)),
+            Err(reason) => {
+                misfit.get_or_insert(reason);
             }
-        };
+        }
+    }
+    if fitting.is_empty() {
+        let reason = misfit.expect("a setting is named");
+        return Err(Error::cif(format!(
+            "the cell does not have the symmetry of {tag} {value:?}: {reason}"
+        )));
+    }
+    let others_misfit = fitting.len() < names.len();
+    type Score = (bool, bool, usize, usize, u64, bool, bool, bool, usize);
+    let mut scored: Vec<(Score, Candidate, Settled)> = Vec::with_capacity(fitting.len());
+    for (index, (candidate, cell)) in fitting.into_iter().enumerate() {
+        let lattice = cell_lattice(&cell)?;
+        let assembly = assemble(rows, &candidate.operations, &lattice, options, declared);
         let (expanded, closed) = listing_fit(rows, &candidate.operations, options.site_tolerance);
-        let off_axes = matches!(
-            (candidate.extension(), axes),
-            ("H", Some("R")) | ("R", Some("H"))
-        );
-        let off_unique_axis = matches!(
-            (candidate.unique_axis(), unique),
-            (Some(setting), Some(cell)) if setting != cell
-        );
-        let off_formula = declared.is_some_and(|declared| !matches_declared(&assembly, declared));
+        let nearness = declared.map_or(u64::MAX, |declared| {
+            nearness(departure(&assembly.contents, declared))
+        });
         let score = (
             expanded && !closed,
             !(expanded && closed),
             assembly.collisions,
             assembly.multiplicity_mismatches,
-            off_formula,
-            off_axes,
-            off_unique_axis,
+            nearness,
+            !written.changes(&cell).is_empty(),
             !candidate.explicit,
             !candidate.setting.reference,
             index,
         );
-        scored.push((score, candidate, assembly));
-    }
-    if scored.is_empty() {
-        return Err(first_error.expect("every candidate failed with an error"));
+        let settled = Settled {
+            cell,
+            lattice,
+            assembly,
+        };
+        scored.push((score, candidate, settled));
     }
     scored.sort_by_key(|(score, ..)| *score);
     let mut scored = scored.into_iter();
-    let (best, candidate, assembly) = scored.next().expect("one candidate");
-    let reason = match scored.next() {
-        None => "the other settings cannot hold the listed atoms".to_string(),
+    let (best, candidate, settled) = scored.next().expect("a setting fits the cell");
+    let reason: String = match scored.next() {
+        None if !others_misfit => return Ok((candidate.operations, settled)),
+        None => "the cell does not have the symmetry of the others".into(),
         Some((runner_up, ..)) => {
             if best.0 != runner_up.0 {
                 "the others do not map the already expanded listing onto itself".into()
@@ -1742,21 +2320,15 @@ fn settle(
                 "the others put atoms on top of each other".into()
             } else if best.3 != runner_up.3 {
                 "its orbits match the listed multiplicities".into()
-            } else if best.4 != runner_up.4 {
+            } else if best.4 != runner_up.4 && runner_up.4 == u64::MAX {
                 "it holds the cell's declared contents".into()
+            } else if best.4 != runner_up.4 {
+                "it comes nearer the cell's declared contents".into()
             } else if best.5 != runner_up.5 {
-                let shape = if axes == Some("R") {
-                    "rhombohedral"
-                } else {
-                    "hexagonal"
-                };
-                format!("the cell has {shape} axes")
+                "the cell has its symmetry to the cell's precision".into()
             } else if best.6 != runner_up.6 {
-                let axis = ["a", "b", "c"][unique.expect("the unique axis told them apart")];
-                format!("the cell's unique axis is {axis}")
-            } else if best.7 != runner_up.7 {
                 "the file names it".into()
-            } else if best.8 != runner_up.8 {
+            } else if best.7 != runner_up.7 {
                 "it is the reference setting".into()
             } else {
                 "it comes first in the table".into()
@@ -1771,5 +2343,53 @@ fn settle(
             candidate.setting.name
         ),
     ));
-    Ok((candidate, assembly))
+    Ok((candidate.operations, settled))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A site of the element `z` near a special position: a full atom split
+    /// around it, or half an atom on it.
+    fn open_site(z: u8) -> OpenSite {
+        OpenSite {
+            on_by_precision: false,
+            split: vec![(z, (1.0, 0.01))],
+            on: vec![(z, (0.5, 0.005))],
+        }
+    }
+
+    fn contents(amounts: &[(u8, f64)]) -> Contents {
+        amounts
+            .iter()
+            .map(|&(z, amount)| (z, (amount, 0.0)))
+            .collect()
+    }
+
+    #[test]
+    fn sites_settled_alone_stand_only_where_they_agree_together() {
+        // Beyond the joint limit, each sodium site alone comes nearer the
+        // declared 16.6 on its position, but the 17 on theirs hold 8.5: none
+        // is settled by the declared contents.
+        let sodium: Vec<OpenSite> = (0..=JOINT_LIMIT).map(|_| open_site(11)).collect();
+        assert_eq!(
+            settle_open_sites(&sodium, &Contents::default(), &contents(&[(11, 16.6)])),
+            vec![None; JOINT_LIMIT + 1]
+        );
+        // Where the sites settled alone agree together, they stand: here
+        // the potassium site, on its position.
+        let mut mixed: Vec<OpenSite> = (0..JOINT_LIMIT).map(|_| open_site(11)).collect();
+        mixed.push(open_site(19));
+        let mut expected = vec![None; JOINT_LIMIT];
+        expected.push(Some(true));
+        assert_eq!(
+            settle_open_sites(
+                &mixed,
+                &Contents::default(),
+                &contents(&[(11, 16.0), (19, 0.5)])
+            ),
+            expected
+        );
+    }
 }

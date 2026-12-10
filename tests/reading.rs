@@ -80,7 +80,7 @@ fn values_beyond_ascii_read_without_aborting() {
 #[test]
 fn a_cell_without_the_symmetry_of_its_operations_is_refused() {
     // COD 5910128 names the cubic P 42 3 2 for a 2.82 × 5.52 × 11.46 Å cell;
-    // the group's three-fold axes map one cell edge onto another.
+    // the group's three-fold axes make the three edges one length.
     let text = cif(
         "_symmetry_space_group_name_H-M 'P 42 3 2'\n",
         "O1 O 0.1 0.2 0.3 1\n",
@@ -89,32 +89,91 @@ fn a_cell_without_the_symmetry_of_its_operations_is_refused() {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("the cell does not have the symmetry of its operations")
-            && err.contains("maps a (5.0000 Å) onto a vector of 7.0000 Å"),
+        err.contains(
+            "the cell does not have the symmetry of _symmetry_space_group_name_h-m \"P 42 3 2\": a is 5 Å, where the symmetry makes it 6.0553 Å"
+        ),
+        "{err}"
+    );
+    // Listed operations are held to the same rule.
+    let listed = cif(&operations("x,y,z\nz,x,y\ny,z,x\n"), "O1 O 0.1 0.2 0.3 1\n");
+    let err = read_cif_str(&listed, &CifOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(
+            "the cell does not have the symmetry of its operations: a is 5 Å, where the symmetry makes it 6.0553 Å"
+        ),
         "{err}"
     );
 }
 
 #[test]
-fn a_cell_slightly_off_the_symmetry_of_its_operations_is_read_with_a_note() {
+fn a_cell_slightly_off_the_symmetry_of_its_operations_is_read_with_it() {
     // Monoclinic operations, b unique, with alpha given as 90.06°: read as
-    // given, the departure reported.
+    // 90°, the mean of the cell's images under the operations, and the
+    // departure, beyond the precision of the digits given, reported.
     let text = "data_test\n_cell_length_a 5\n_cell_length_b 6\n_cell_length_c 7\n_cell_angle_alpha 90.06\n_cell_angle_beta 90\n_cell_angle_gamma 90\nloop_\n_symmetry_equiv_pos_as_xyz\n'x,y,z'\n'-x,y,-z'\n'-x,-y,-z'\n'x,-y,z'\nloop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\nO1 O 0.1 0.2 0.3\n";
     let read = read_text(text);
     assert_eq!(read.atoms.len(), 4);
-    assert_eq!(read.cell.alpha, 90.06);
+    assert_eq!(read.cell.alpha, 90.0);
     assert_eq!(kinds(&read), [DiagnosticKind::CellSymmetryMismatch]);
     let message = &read.diagnostics[0].message;
     assert!(
-        message.contains("-x,y,-z changes the angle between b and c from 90.060° to 89.940°"),
+        message.ends_with("read with the symmetry: α 90.06° as 90.000°"),
         "{message}"
     );
+    // Within three standard uncertainties of the symmetry, the cell is read
+    // with it and nothing is reported.
+    let precise =
+        read_text(&text.replace("_cell_angle_alpha 90.06\n", "_cell_angle_alpha 90.06(3)\n"));
+    assert_eq!((precise.cell.alpha, kinds(&precise)), (90.0, vec![]));
     // The angle the two-fold axis allows to be oblique is no departure.
     let oblique = text.replace(
         "_cell_angle_alpha 90.06\n_cell_angle_beta 90",
         "_cell_angle_alpha 90\n_cell_angle_beta 95",
     );
     assert_eq!(kinds(&read_text(&oblique)), []);
+    // Beyond 1°, the established default, the cell does not have the
+    // symmetry of its operations.
+    let far = text.replace("_cell_angle_alpha 90.06\n", "_cell_angle_alpha 91.5\n");
+    let err = read_cif_str(&far, &CifOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("the cell does not have the symmetry of its operations: α is 91.5°, where the symmetry makes it 90.0000°"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_name_is_read_where_the_cell_does_not_have_the_symmetry_of_the_listed_operations() {
+    // R 3 in hexagonal axes with its operations listed in rhombohedral
+    // ones: the cell has the symmetry of the setting the name admits.
+    let text = cif(
+        &format!(
+            "_symmetry_space_group_name_H-M 'R 3'\n{}",
+            operations("x,y,z\nz,x,y\ny,z,x\n")
+        ),
+        "O1 O 0.1 0.2 0.3 1\n",
+    )
+    .replace("_cell_length_b 6\n", "_cell_length_b 5\n")
+    .replace("_cell_angle_gamma 90\n", "_cell_angle_gamma 120\n");
+    let read = read_text(&text);
+    assert_eq!((read.operations.len(), read.atoms.len()), (9, 9));
+    assert_eq!(
+        kinds(&read),
+        [
+            DiagnosticKind::SpaceGroupMismatch,
+            DiagnosticKind::SettingChosen
+        ]
+    );
+    assert!(
+        read.diagnostics[0].message.starts_with(
+            "the cell does not have the symmetry of the operations under _symmetry_equiv_pos_as_xyz but has that of _symmetry_space_group_name_h-m \"R 3\""
+        ),
+        "{}",
+        read.diagnostics[0].message
+    );
 }
 
 #[test]
@@ -127,7 +186,7 @@ fn the_cell_settles_the_unique_axis_of_a_short_monoclinic_symbol() {
     assert_eq!(kinds(&read), [DiagnosticKind::SettingChosen]);
     let message = &read.diagnostics[0].message;
     assert!(
-        message.contains("P 1 1 21/b is read: the cell's unique axis is c"),
+        message.contains("P 1 1 21/b is read: the cell does not have the symmetry of the others"),
         "{message}"
     );
 }
@@ -158,8 +217,42 @@ fn dummy_atoms_are_skipped() {
 }
 
 #[test]
-fn a_listing_already_expanded_is_read_once() {
-    // Rows such as Br1F* repeat atoms at symmetry images.
+fn rows_repeating_a_partly_present_atom_are_read_once_where_the_formula_says_so() {
+    // A listing partly expanded: Pd1* and Pd2* repeat Pd1 and Pd2 at their
+    // inversion images, O1's is not listed. Pd1 and Pd1* would fill their
+    // site to 1.6, which opens the question; read once, every repeat holds
+    // the declared O2 Pd2, where added and scaled they hold Pd 2.8.
+    let rows = "Pd1 Pd 0.1 0.2 0.3 0.8\nPd1* Pd -0.1 -0.2 -0.3 0.8\nPd2 Pd 0.3 0.2 0.1 0.2\nPd2* Pd -0.3 -0.2 -0.1 0.2\nO1 O 0.25 0.1 0.4 1\n";
+    let symmetry = "_symmetry_space_group_name_H-M 'P -1'\n";
+    let declared = format!("{symmetry}_chemical_formula_sum 'O2 Pd2'\n_cell_formula_units_Z 1\n");
+    let read = read_text(&cif(&declared, rows));
+    assert_eq!(composition(&read), formula(&[("O", 2.0), ("Pd", 2.0)]));
+    assert_eq!(kinds(&read), [DiagnosticKind::RepeatedAtom]);
+    assert!(
+        read.diagnostics[0]
+            .message
+            .starts_with("Pd1*, Pd2*: rows repeating a partly present atom of their site"),
+        "{}",
+        read.diagnostics[0].message
+    );
+    // Without declared contents, the rows add as rows on one position do,
+    // and the site they overfill is scaled to a full one.
+    let plain = read_text(&cif(symmetry, rows));
+    assert_eq!(composition(&plain), formula(&[("O", 2.0), ("Pd", 2.8)]));
+    assert_eq!(kinds(&plain), [DiagnosticKind::OverfullSite]);
+    // A row repeats an earlier row, not the sum of those before it: the
+    // third of three Pd rows of 0.45 fills the site past 1.
+    let thrice = "Pd1 Pd 0.1 0.2 0.3 0.45\nPd1a Pd 0.1 0.2 0.3 0.45\nPd1b Pd 0.1 0.2 0.3 0.45\n";
+    let declared = "_symmetry_space_group_name_H-M 'P 1'\n_chemical_formula_sum 'Pd0.45'\n_cell_formula_units_Z 1\n";
+    let read = read_text(&cif(declared, thrice));
+    assert_eq!(composition(&read), formula(&[("Pd", 0.45)]));
+    assert_eq!(kinds(&read), [DiagnosticKind::RepeatedAtom]);
+}
+
+#[test]
+fn rows_repeating_a_full_atom_are_read_once() {
+    // Rows such as Br1F* repeat full atoms at symmetry images, a listing
+    // partly expanded: a site cannot hold two full atoms.
     let path = fixture("cod__1100217.cif");
     let read = read_cif(&path, &CifOptions::default()).unwrap();
     // C12 H38 Br2 N8 Ni P2, Z = 4.
@@ -173,6 +266,13 @@ fn a_listing_already_expanded_is_read_once() {
     ]);
     assert_eq!(composition(&read), expected);
     assert_eq!(kinds(&read), [DiagnosticKind::RepeatedAtom]);
+    assert!(
+        read.diagnostics[0]
+            .message
+            .ends_with("rows repeating a full atom of their site, which cannot hold two; each atom is read once"),
+        "{}",
+        read.diagnostics[0].message
+    );
 }
 
 #[test]
@@ -309,12 +409,105 @@ fn slightly_overfull_sites_are_scaled_to_full_ones() {
 }
 
 #[test]
-fn modulated_structures_are_refused() {
-    let path = fixture("cod__2100690.cif");
-    let err = read_cif(&path, &CifOptions::default())
+fn magnetic_structures_are_read_without_their_moments() {
+    // The operations on positions are each centring after each operation,
+    // time reversal left out.
+    let text = "data_magnetic
+_cell_length_a 5
+_cell_length_b 6
+_cell_length_c 7
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+loop_
+_space_group_symop_magn_operation.id
+_space_group_symop_magn_operation.xyz
+1 x,y,z,+1
+2 -x,-y,-z,+1
+loop_
+_space_group_symop_magn_centering.id
+_space_group_symop_magn_centering.xyz
+1 x,y,z,+1
+2 x+1/2,y+1/2,z,-1
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+Fe1 Fe 0.1 0.2 0.3
+loop_
+_atom_site_moment.label
+_atom_site_moment.crystalaxis_x
+_atom_site_moment.crystalaxis_y
+_atom_site_moment.crystalaxis_z
+Fe1 3.5 0 0
+";
+    let read = read_text(text);
+    assert_eq!((read.operations.len(), read.atoms.len()), (4, 4));
+    assert_eq!(kinds(&read), [DiagnosticKind::IgnoredMagnetism]);
+    // Translations rounded in the file are read exact before they combine,
+    // so that their rounding does not add up past what is read exact.
+    let rounded = text
+        .replace("2 -x,-y,-z,+1", "2 -x+0.0009,-y,-z,+1")
+        .replace("2 x+1/2,y+1/2,z,-1", "2 x+0.5009,y+0.5,z,-1");
+    assert_eq!(read_text(&rounded).operations.len(), 4);
+}
+
+#[test]
+fn cartesian_coordinates_are_read_through_the_files_transformation() {
+    let text = |transformation: &str| {
+        format!(
+            "data_cartesian\n_cell_length_a 4\n_cell_length_b 4\n_cell_length_c 4\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n_symmetry_space_group_name_H-M 'P 1'\n{transformation}loop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_Cartn_x\n_atom_site_Cartn_y\n_atom_site_Cartn_z\nNa1 Na 1 2 3\n"
+        )
+    };
+    let fract = "_atom_sites_fract_tran_matrix_11 0.25\n_atom_sites_fract_tran_matrix_12 0\n_atom_sites_fract_tran_matrix_13 0\n_atom_sites_fract_tran_matrix_21 0\n_atom_sites_fract_tran_matrix_22 0.25\n_atom_sites_fract_tran_matrix_23 0\n_atom_sites_fract_tran_matrix_31 0\n_atom_sites_fract_tran_matrix_32 0\n_atom_sites_fract_tran_matrix_33 0.25\n";
+    // The transformation the other way is inverted.
+    let cartn = fract
+        .replace("fract_tran", "Cartn_tran")
+        .replace(" 0.25\n", " 4\n");
+    for transformation in [fract.to_string(), cartn] {
+        let read = read_text(&text(&transformation));
+        assert_eq!(read.sites[0].position, [0.25, 0.5, 0.75]);
+    }
+    // Without the file's transformation, there is no reading.
+    let err = read_cif_str(&text(""), &CifOptions::default())
         .unwrap_err()
         .to_string();
-    assert!(err.contains("modulated structures"), "{err}");
+    assert!(err.contains("Cartesian coordinates need"), "{err}");
+    // Nor where it takes a position beyond the numbers.
+    let beyond = fract.replace("_matrix_12 0\n", "_matrix_12 1e308\n");
+    let err = read_cif_str(&text(&beyond), &CifOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no finite fractional position"), "{err}");
+    // An exponent at the end of its range gives a coordinate's precision.
+    let read = read_text(&text(fract).replace("Na1 Na 1 2 3", "Na1 Na 0.0e-2147483648 2 3"));
+    assert_eq!(read.sites[0].position, [0.0, 0.5, 0.75]);
+}
+
+#[test]
+fn modulated_structures_are_read_as_their_average() {
+    // The first three dimensions of the superspace operations, and the
+    // average structure's atoms.
+    let path = fixture("cod__2100690.cif");
+    let read = read_cif(&path, &CifOptions::default()).unwrap();
+    // Its 16 listed operations are kept, placing the 7 sites' 52 atoms.
+    assert_eq!(
+        read.symmetry_source,
+        SymmetrySource::Listed {
+            tag: "_space_group_symop_ssg_operation_algebraic".into()
+        }
+    );
+    assert_eq!(
+        (read.operations.len(), read.sites.len(), read.atoms.len()),
+        (16, 7, 52)
+    );
+    assert!(
+        kinds(&read).contains(&DiagnosticKind::IgnoredModulation),
+        "{:?}",
+        kinds(&read)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -408,12 +601,13 @@ fn species_sharing_a_site_keep_their_rows_labels() {
 }
 
 #[test]
-fn pseudo_atoms_and_deuterium() {
+fn groups_deuterium_and_placeholder_elements() {
     let text = cif(
         "",
-        "O1 OH 0.1 0.1 0.1 1\nD1 D 0.2 0.2 0.2 1\nO2 Ow 0.3 0.3 0.3 1\nW1 Wat 0.4 0.4 0.4 1\n",
+        "O1 OH 0.1 0.1 0.1 1\nD1 D 0.2 0.2 0.2 1\nO2 Ow 0.3 0.3 0.3 1\nW1 H2O 0.4 0.4 0.4 1\n",
     );
-    // The hydroxyl pseudo-atom is its oxygen; deuterium stays D.
+    // A type symbol written as the formula of a group is its first atom
+    // other than hydrogen; Ow is O by its first letter; deuterium stays D.
     let read = read_text(&text);
     assert_eq!(composition(&read), formula(&[("D", 1.0), ("O", 3.0)]));
     assert_eq!(
@@ -422,7 +616,58 @@ fn pseudo_atoms_and_deuterium() {
     );
     assert!(read.diagnostics[0]
         .message
-        .contains("O1 (OH as O), W1 (Wat as O)"));
+        .contains("O1 (OH as O), W1 (H2O as O)"));
+    // Two letters naming one element whose first letter names another are
+    // read as the first letter where the declared formula lists it alone.
+    let open = "data_test\n_cell_length_a 5\n_cell_length_b 6\n_cell_length_c 7\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n_symmetry_space_group_name_H-M 'P 1'\nloop_\n_atom_site_label\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\nCN1 0.1 0.2 0.3\nN1 0.3 0.3 0.3\n";
+    let declared = open.replace(
+        "_symmetry_space_group_name_H-M 'P 1'\n",
+        "_symmetry_space_group_name_H-M 'P 1'\n_chemical_formula_sum 'C N'\n_cell_formula_units_Z 1\n",
+    );
+    let read = read_text(&declared);
+    assert_eq!(composition(&read), formula(&[("C", 1.0), ("N", 1.0)]));
+    assert_eq!(kinds(&read), [DiagnosticKind::AmbiguousElement]);
+    // The formula names its elements without Z. Labels as mineral databases
+    // write them: Wat is water's oxygen, NH4 the ammonium's nitrogen.
+    let labels = open
+        .replace(
+            "_symmetry_space_group_name_H-M 'P 1'\n",
+            "_symmetry_space_group_name_H-M 'P 1'\n_chemical_formula_sum 'C H4 N2 O'\n",
+        )
+        .replace(
+            "N1 0.3 0.3 0.3\n",
+            "N1 0.3 0.3 0.3\nNH4 0.5 0.5 0.5\nWat1 0.7 0.7 0.7\n",
+        );
+    let read = read_text(&labels);
+    assert_eq!(
+        composition(&read),
+        formula(&[("C", 1.0), ("N", 2.0), ("O", 1.0)])
+    );
+    assert_eq!(
+        kinds(&read),
+        [DiagnosticKind::PseudoAtom, DiagnosticKind::AmbiguousElement]
+    );
+    assert!(read.diagnostics[0].message.contains("Wat1 (Wat1 as O)"));
+    assert!(read.diagnostics[1]
+        .message
+        .contains("CN1 (CN1 as C), NH4 (NH4 as N)"));
+    // Without one, the two letters are the element.
+    let read = read_text(open);
+    assert_eq!(composition(&read), formula(&[("Cn", 1.0), ("N", 1.0)]));
+    assert_eq!(kinds(&read), []);
+    // A placeholder type names no element.
+    for code in ["M", "X"] {
+        let err = read_cif_str(
+            &cif("", &format!("A1 {code} 0.1 0.1 0.1 1\n")),
+            &CifOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(&format!("A1: {code:?} names no element")),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -440,11 +685,18 @@ _atom_site_occupancy
 Na1 0 0 0 .
 Cl1 0.5 0.5 0.5 1
 X1 ? ? ? ?
+K1 0.1 . 0.3 1
 O1 0.25 0.25 0.25 0
 ";
     let read = read_text(text);
     assert_eq!(read.cell.gamma, 90.0);
     assert_eq!(composition(&read), formula(&[("Cl", 1.0), ("Na", 1.0)]));
+    // A row giving a placeholder for any coordinate gives no position.
+    let placeholders = &read.diagnostics[3].message;
+    assert!(
+        placeholders.starts_with("2 atom row(s) give a placeholder"),
+        "{placeholders}"
+    );
     assert_eq!(
         kinds(&read),
         [
@@ -727,8 +979,9 @@ fn the_declared_contents_settle_a_site_near_a_special_position() {
     // Na off the mirror y = 0 by 0.024 Å at occupancy 0.5, which the file
     // places neither on it nor off it: one atom on the mirror holds half a
     // sodium per cell, an atom split around it one. The declared contents
-    // settle it either way, before the distance; a formula fitting neither
-    // reading leaves the distance to decide, as does none.
+    // settle it either way, before the precision of its coordinates; a
+    // formula agreeing with neither reading leaves the precision to decide,
+    // as does none.
     let mirror = operations("x,y,z\nx,-y,z\n");
     let read = |formula: &str, row: &str| {
         read_text(&cif(
@@ -751,20 +1004,32 @@ fn the_declared_contents_settle_a_site_near_a_special_position() {
     assert!(split.diagnostics[0]
         .message
         .contains("settled by the cell's declared contents: Na1 (occupancy 0.5, 0.024 Å from it) split around it"));
-    // Closer than the rounding distance, the distance alone would put it on
-    // the mirror; the contents say split.
-    let apart = read("Na O", "Na1 Na 0.1 0.002 0.1 0.5\n");
+    // Within three standard uncertainties of the mirror, the precision alone
+    // would put it on the mirror; the contents say split.
+    let apart = read("Na O", "Na1 Na 0.1 0.002(1) 0.1 0.5\n");
     assert_eq!(apart.atoms.len(), 3);
-    // Three sodiums fit neither reading: the distance decides, and says so.
+    // Three sodiums agree with neither reading: the precision decides, and
+    // says so.
     let neither = read("Na3 O", "Na1 Na 0.1 0.004 0.1 0.5\n");
     assert_eq!(neither.atoms.len(), 3);
     assert!(
         neither.diagnostics[0].message.contains(
-            "and the declared contents do not settle, read by their distance from it (0.015 Å): Na1 (occupancy 0.5, 0.024 Å from it) split around it"
+            "and the declared contents do not settle, read on it where their listed coordinates lie within their precision of it, else split around it: Na1 (occupancy 0.5, 0.024 Å from it) split around it"
         ),
         "{}",
         neither.diagnostics[0].message
     );
+    // Occupancies written to one decimal leave both readings within the
+    // rounding of the digits; the contents choose the nearer.
+    let rounded = read(
+        "Na5.5 O",
+        "Na1 Na 0.1 0.004 0.1 0.5\nNa2 Na 0.2 0.2 0.2 0.5\nNa3 Na 0.3 0.3 0.3 0.5\nNa4 Na 0.4 0.3 0.2 0.5\nNa5 Na 0.3 0.2 0.4 0.5\nNa6 Na 0.2 0.4 0.3 0.5\n",
+    );
+    let na1 = rounded.atoms.iter().filter(|a| a.site == 0).count();
+    assert_eq!(na1, 1);
+    assert!(rounded.diagnostics[0].message.contains(
+        "settled by the cell's declared contents: Na1 (occupancy 0.5, 0.024 Å from it) on it"
+    ));
     // Two open sites of one element are settled together: K at 0.25 near
     // the mirror and the Na above, with the formula holding both split.
     let both = read(
@@ -786,14 +1051,14 @@ fn sites_near_special_positions_snap_where_the_file_says_so() {
     let full = read("Na1 Na 0.1 0.004 0.1 1\n");
     assert_eq!((full.atoms.len(), full.sites[0].position[1]), (1, 0.0));
     assert!(full.diagnostics.is_empty(), "{:?}", full.diagnostics);
-    // At 0.5 they can be an atom split around the mirror: farther than the
-    // rounding distance, kept apart and reported.
+    // At 0.5 they can be an atom split around the mirror: listed off it by
+    // more than the rounding of the digits, kept apart and reported.
     let half = read("Na1 Na 0.1 0.004 0.1 0.5\n");
     assert_eq!(half.atoms.len(), 2);
     assert_eq!(kinds(&half), [DiagnosticKind::AmbiguousSpecialPosition]);
     assert!(half.diagnostics[0].message.contains("split around it"));
-    // Closer than the rounding distance: on the mirror.
-    let near = read("Na1 Na 0.1 0.002 0.1 0.5\n");
+    // Within three standard uncertainties of it: on the mirror.
+    let near = read("Na1 Na 0.1 0.004(2) 0.1 0.5\n");
     assert_eq!(near.atoms.len(), 1);
     assert!(near.diagnostics[0].message.contains("on it"));
     // Within the site tolerance, images are one atom whatever the occupancy.
@@ -885,7 +1150,7 @@ fn the_file_places_a_site_near_a_special_position_by_its_own_word() {
             &with_column(
                 &axis,
                 "_atom_site_refinement_flags_posn",
-                &format!("Na1 Na 0 0.002 0.1 0.25 {flags} {group}\n"),
+                &format!("Na1 Na 0 0.002(1) 0.1 0.25 {flags} {group}\n"),
             )
             .replace(
                 "_atom_site_refinement_flags_posn\n",
@@ -1213,13 +1478,18 @@ fn sites_that_end_on_one_position_are_one_site() {
     let halves = read("Na1 Na 0.2 0.2 0.1 0.5\nNa2 Na 0.20013 0.20005 0.1 0.5\n").unwrap();
     assert_eq!(halves.sites.len(), 1);
     assert_eq!(halves.sites[0].occupants[0].occupancy, 1.0);
-    // Two full atoms cannot share a position.
-    let err = read("Fe1 Fe 0.2 0.2 0.1 1\nCr1 Cr 0.20013 0.20005 0.1 1\n")
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("site Fe1: occupancies add up to 2, more than 1.1"),
-        "{err}"
+    // Two full atoms of two species on one position fill it twice over: the
+    // site is scaled to a full one, half of each.
+    let full = read("Fe1 Fe 0.2 0.2 0.1 1\nCr1 Cr 0.20013 0.20005 0.1 1\n").unwrap();
+    let species: Vec<(&str, f64)> = full.sites[0]
+        .occupants
+        .iter()
+        .map(|o| (o.label.as_str(), o.occupancy))
+        .collect();
+    assert_eq!(species, [("Fe1", 0.5), ("Cr1", 0.5)]);
+    assert_eq!(
+        kinds(&full),
+        [DiagnosticKind::MergedSites, DiagnosticKind::OverfullSite]
     );
     // Rows listed 1.00008e-4 apart, to more decimals than cifmi writes, are
     // 1e-4 apart, within the tolerance, once written: one site too.

@@ -12,9 +12,6 @@ pub struct CifOptions {
     /// Coordinates within this relative distance of 1/3 or 2/3 snap to them:
     /// a CIF writes 0.3333 for a third.
     pub frac_tolerance: f64,
-    /// Sites whose total occupancy exceeds this are an error; totals between
-    /// 1 and this are scaled to a full site and reported.
-    pub occupancy_tolerance: f64,
     /// Operations that move a site by less than this many Å form its site
     /// symmetry; the site moves to the mean of those images, so its orbit is
     /// expanded exactly.
@@ -29,7 +26,6 @@ impl CifOptions {
             block: None,
             site_tolerance: 1e-4,
             frac_tolerance: 1e-4,
-            occupancy_tolerance: 1.1,
             special_position_tolerance: 0.05,
         }
     }
