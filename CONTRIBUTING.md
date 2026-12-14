@@ -119,6 +119,32 @@ Node manifests are synced from it.
    again, tags `vX.Y.Z`, and the tag publishes the crate to crates.io, the
    wheels to PyPI and the Node packages to npm.
 
+### GitHub release notes
+
+Replace the contents of `.github/release-notes.md` when bumping the version.
+Start with `## vX.Y.Z` and write one short bullet per user-visible change
+under `### Changes`. Keep relevant advisory links. Add `### Upgrade notes`
+only for migration steps or changes in compatibility. Use the existing file
+as a template. Preview with a full checkout and Python 3.11 or later:
+
+```sh
+python3 .github/release_notes.py vX.Y.Z
+```
+
+The workflow checks the summary before tagging. It generates pinned
+install commands, minimum versions, documentation links and the comparison
+from the tagged source. Stable releases compare with the previous stable
+tag. Previews compare within their series or fall back to the last stable tag.
+
+The GitHub release appears after crates.io, PyPI and npm have all published
+the same tag and commit. After recovering a failed upload, the check runs
+again. To retry only the GitHub release, run the following from the default
+branch. It preserves an existing release.
+
+```sh
+gh workflow run github-release.yml -f tag=vX.Y.Z
+```
+
 ### Registry setup and the first release
 
 Before running the release workflow:
