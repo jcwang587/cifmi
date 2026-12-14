@@ -892,6 +892,56 @@ fn oxidation_table_matches_equivalent_charge_spellings() {
 }
 
 #[test]
+fn oxidation_aliases_match_parsed_charges_and_respect_exact_entries() {
+    let oxidation = |types: &str, code: &str| {
+        let text = cif(
+            &format!("loop_\n_atom_type_symbol\n_atom_type_oxidation_number\n{types}"),
+            &format!("Fe1 {code} 0 0 0 1\n"),
+        );
+        read_text(&text).sites[0].occupants[0].oxidation
+    };
+    for code in ["Fe03+", "Fe+003", "FE3+", "fe+3"] {
+        assert_eq!(oxidation("Fe3+ 2.8\n", code), 2.8, "{code}");
+    }
+    assert_eq!(oxidation("FE03+ 2.8\n", "Fe3+"), 2.8);
+    for types in ["Fe3+ 2.8\nFe+3 3\n", "Fe+3 3\nFe3+ 2.8\n"] {
+        assert_eq!(oxidation(types, "Fe3+"), 2.8);
+        assert_eq!(oxidation(types, "Fe+3"), 3.0);
+        assert_eq!(oxidation(types, "Fe03+"), 0.0);
+    }
+    let types = "Fe 3\nFe3+ 2.8\nFe03+ ?\n";
+    assert_eq!(oxidation(types, "Fe03+"), 0.0);
+    assert_eq!(oxidation(types, "Fe3+"), 2.8);
+    assert_eq!(oxidation(types, "FE3+"), 0.0);
+}
+
+#[test]
+fn charged_types_and_labels_only_use_compatible_bare_numbers() {
+    for (code, expected) in [
+        ("FE3+", 3.0),
+        ("FE2+", 0.0),
+        ("fe+03", 3.0),
+        ("Fe++3", 0.0),
+        ("Fe-3+", 0.0),
+        ("FE--3", 0.0),
+        ("Fe+-A", 0.0),
+        ("Fe128+", 0.0),
+    ] {
+        let table = "loop_\n_atom_type_symbol\n_atom_type_oxidation_number\nFe 3\n";
+        let typed = cif(table, &format!("Fe1 {code} 0 0 0 1\n"));
+        let label =
+            cif(table, &format!("{code} 0 0 0 1\n")).replace("_atom_site_type_symbol\n", "");
+        for text in [typed, label] {
+            assert_eq!(
+                read_text(&text).sites[0].occupants[0].oxidation,
+                expected,
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn bare_oxidation_numbers_match_charges_and_hyphenated_labels() {
     let table = "loop_\n_atom_type_symbol\n_atom_type_oxidation_number\nLi 1\nO -2\nFe 3\n";
     let numbers = |text: &str| {

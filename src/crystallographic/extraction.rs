@@ -567,11 +567,79 @@ fn together(a: &Column<'_, '_>, b: &Column<'_, '_>) -> bool {
     }
 }
 
+/// CIF atom types can use upper-case symbols. Normalize just the element
+/// prefix and leave the charge, including its sign, to the species parser.
+fn type_species(code: &str) -> Option<(Element, i8)> {
+    let code = code.trim();
+    let n = code.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if !(1..=2).contains(&n) {
+        return None;
+    }
+    let mut normalized = code.to_owned();
+    normalized[..1].make_ascii_uppercase();
+    normalized[1..n].make_ascii_lowercase();
+    parse_species(&normalized).ok()
+}
+
+#[derive(Default)]
+struct OxidationStates {
+    exact: FxHashMap<String, f64>,
+    by_species: FxHashMap<(Element, i8), f64>,
+    by_element: FxHashMap<Element, f64>,
+}
+
+impl OxidationStates {
+    fn insert(&mut self, code: &str, number: f64) {
+        self.exact.insert(code.to_owned(), number);
+        if let Some(species) = type_species(code) {
+            // Only an unambiguous number can supply a missing entry.
+            let agree = |old: &mut f64| {
+                if *old != number {
+                    *old = 0.0;
+                }
+            };
+            self.by_species
+                .entry(species)
+                .and_modify(agree)
+                .or_insert(number);
+            self.by_element
+                .entry(species.0)
+                .and_modify(agree)
+                .or_insert(number);
+        }
+    }
+
+    fn lookup(&self, code: &str, element: Element, label: bool) -> Option<f64> {
+        if let Some(&number) = self.exact.get(code) {
+            return Some(number);
+        }
+        let bare = self.by_species.get(&(element, 0)).copied();
+        // The hyphen in a label such as Fe1-A is punctuation. A malformed
+        // charge such as Fe++3 must never borrow a bare element's number.
+        let hyphenated = label
+            && !code.contains('+')
+            && code
+                .split_once('-')
+                .is_some_and(|(_, part)| part.starts_with(|c: char| c.is_ascii_alphabetic()));
+        if !code.contains(['+', '-']) || hyphenated {
+            return bare.or_else(|| self.by_element.get(&element).copied());
+        }
+        let (symbol, charge) = type_species(code)?;
+        if symbol != element {
+            return None;
+        }
+        self.by_species
+            .get(&(element, charge))
+            .copied()
+            .or_else(|| bare.filter(|&number| number == f64::from(charge)))
+    }
+}
+
 /// Oxidation numbers by exact type, including an explicit zero for a missing
 /// number. Equivalent charge spellings and bare elements are fallbacks only
 /// where all matching types agree. Unreadable values are returned to report.
-fn oxidation_states(block: &Block<'_>) -> (FxHashMap<String, f64>, Vec<String>) {
-    let mut out = FxHashMap::default();
+fn oxidation_states(block: &Block<'_>) -> (OxidationStates, Vec<String>) {
+    let mut out = OxidationStates::default();
     let mut unreadable = Vec::new();
     let (Some(symbols), Some(numbers)) = (
         block.column("_atom_type_symbol"),
@@ -585,7 +653,6 @@ fn oxidation_states(block: &Block<'_>) -> (FxHashMap<String, f64>, Vec<String>) 
         );
         return (out, unreadable);
     }
-    let mut read = Vec::new();
     for (symbol, value) in symbols.iter().zip(numbers.iter()) {
         // An explicit placeholder or unreadable entry takes precedence
         // over a number from another type of the same element.
@@ -597,37 +664,8 @@ fn oxidation_states(block: &Block<'_>) -> (FxHashMap<String, f64>, Vec<String>) 
             }
             None => 0.0,
         };
-        read.push((symbol.text.to_string(), oxidation));
+        out.insert(&symbol.text, oxidation);
     }
-    for (symbol, oxidation) in &read {
-        let Ok((element, charge)) = parse_species(symbol) else {
-            continue;
-        };
-        let mut alias = |key| {
-            out.entry(key)
-                .and_modify(|existing| {
-                    if *existing != *oxidation {
-                        *existing = 0.0;
-                    }
-                })
-                .or_insert(*oxidation);
-        };
-        let bare = element.symbol();
-        alias(bare.to_owned());
-        if charge != 0 {
-            // A table may say Li+ where the site says Li1+ or Li+1.
-            // Use the table's number, never infer it from the spelling.
-            let sign = if charge < 0 { '-' } else { '+' };
-            let magnitude = charge.unsigned_abs();
-            alias(format!("{bare}{magnitude}{sign}"));
-            alias(format!("{bare}{sign}{magnitude}"));
-            if magnitude == 1 {
-                alias(format!("{bare}{sign}"));
-            }
-        }
-    }
-    // Explicit entries always override aliases, including placeholders.
-    out.extend(read);
     (out, unreadable)
 }
 
@@ -921,22 +959,8 @@ fn rows(
             formula,
             &mut notes,
         )?;
-        // A charged code may use a matching number from the bare
-        // element. In a label such as Fe1-A the hyphen is punctuation.
         let oxidation = oxidation_numbers
-            .get(code)
-            .or_else(|| {
-                let bare = oxidation_numbers.get(element.symbol())?;
-                if !code.contains(['+', '-']) {
-                    return Some(bare);
-                }
-                match parse_species(code) {
-                    Ok((_, charge)) if f64::from(charge) == *bare => Some(bare),
-                    Err(_) if type_value.is_none() => Some(bare),
-                    _ => None,
-                }
-            })
-            .copied()
+            .lookup(code, element, type_value.is_none())
             .unwrap_or(0.0);
         let u_iso = displacement(
             at(&columns.u_iso, i),
