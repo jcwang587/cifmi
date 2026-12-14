@@ -904,6 +904,11 @@ fn oxidation_aliases_match_parsed_charges_and_respect_exact_entries() {
         assert_eq!(oxidation("Fe3+ 2.8\n", code), 2.8, "{code}");
     }
     assert_eq!(oxidation("FE03+ 2.8\n", "Fe3+"), 2.8);
+    let neutral = "Fe 3\nFe0+ 0\n";
+    assert_eq!(oxidation(neutral, "Fe3+"), 3.0);
+    assert_eq!(oxidation(neutral, "FE"), 3.0);
+    assert_eq!(oxidation(neutral, "FE+0"), 0.0);
+    assert_eq!(oxidation("Fe0+ 0.2\nFe 3\n", "Fe-0"), 0.2);
     for types in ["Fe3+ 2.8\nFe+3 3\n", "Fe+3 3\nFe3+ 2.8\n"] {
         assert_eq!(oxidation(types, "Fe3+"), 2.8);
         assert_eq!(oxidation(types, "Fe+3"), 3.0);
@@ -920,6 +925,7 @@ fn charged_types_and_labels_only_use_compatible_bare_numbers() {
     for (code, expected) in [
         ("FE3+", 3.0),
         ("FE2+", 0.0),
+        ("Fe0+", 0.0),
         ("fe+03", 3.0),
         ("Fe++3", 0.0),
         ("Fe-3+", 0.0),

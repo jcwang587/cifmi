@@ -569,7 +569,7 @@ fn together(a: &Column<'_, '_>, b: &Column<'_, '_>) -> bool {
 
 /// CIF atom types can use upper-case symbols. Normalize just the element
 /// prefix and leave the charge, including its sign, to the species parser.
-fn type_species(code: &str) -> Option<(Element, i8)> {
+fn type_species(code: &str) -> Option<(Element, Option<i8>)> {
     let code = code.trim();
     let n = code.bytes().take_while(u8::is_ascii_alphabetic).count();
     if !(1..=2).contains(&n) {
@@ -578,13 +578,15 @@ fn type_species(code: &str) -> Option<(Element, i8)> {
     let mut normalized = code.to_owned();
     normalized[..1].make_ascii_uppercase();
     normalized[1..n].make_ascii_lowercase();
-    parse_species(&normalized).ok()
+    let (element, charge) = parse_species(&normalized).ok()?;
+    // A signed zero (Fe0+) is distinct from a bare element (Fe).
+    Some((element, (n != code.len()).then_some(charge)))
 }
 
 #[derive(Default)]
 struct OxidationStates {
     exact: FxHashMap<String, f64>,
-    by_species: FxHashMap<(Element, i8), f64>,
+    by_species: FxHashMap<(Element, Option<i8>), f64>,
     by_element: FxHashMap<Element, f64>,
 }
 
@@ -613,7 +615,7 @@ impl OxidationStates {
         if let Some(&number) = self.exact.get(code) {
             return Some(number);
         }
-        let bare = self.by_species.get(&(element, 0)).copied();
+        let bare = self.by_species.get(&(element, None)).copied();
         // The hyphen in a label such as Fe1-A is punctuation. A malformed
         // charge such as Fe++3 must never borrow a bare element's number.
         let hyphenated = label
@@ -631,7 +633,7 @@ impl OxidationStates {
         self.by_species
             .get(&(element, charge))
             .copied()
-            .or_else(|| bare.filter(|&number| number == f64::from(charge)))
+            .or_else(|| bare.filter(|&number| Some(number) == charge.map(f64::from)))
     }
 }
 
