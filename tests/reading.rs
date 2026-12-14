@@ -475,6 +475,19 @@ fn cartesian_coordinates_are_read_through_the_files_transformation() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("Cartesian coordinates need"), "{err}");
+    // A singular map gives no three-dimensional coordinates in either direction.
+    for name in ["fract", "Cartn"] {
+        let singular = fract
+            .replace("fract", name)
+            .replace("_matrix_22 0.25", "_matrix_22 0");
+        let err = read_cif_str(&text(&singular), &CifOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("_atom_sites_{name}_tran_matrix has no inverse")),
+            "{err}"
+        );
+    }
     // Nor where it takes a position beyond the numbers.
     let beyond = fract.replace("_matrix_12 0\n", "_matrix_12 1e308\n");
     let err = read_cif_str(&text(&beyond), &CifOptions::default())
@@ -711,6 +724,49 @@ O1 0.25 0.25 0.25 0
 }
 
 #[test]
+fn an_uncertainty_must_end_the_number() {
+    let row = |x: &str| cif("", &format!("O1 O {x} 0 0 1\n"));
+    for x in ["0.1(2)", "1e-1(2)", "1.0E-1(2)"] {
+        assert_eq!(read_text(&row(x)).sites[0].position[0], 0.1);
+    }
+    for x in [
+        "0.1(2",
+        "0.1()",
+        "0.1(a)",
+        "0.1(2)junk",
+        "0.1(2)(3)",
+        "1.0(2)e-1",
+    ] {
+        let err = read_cif_str(&row(x), &CifOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("is not a number"), "{x}: {err}");
+    }
+    let bad = cif("", "Fe1 Fe 0 0 0 0.33(9)junk\n");
+    assert!(read_cif_str(&bad, &CifOptions::default()).is_err());
+}
+
+#[test]
+fn negative_occupancy_cannot_be_read_as_zero() {
+    let text = cif("", "Fe1 Fe 0 0 0 -0.2\nO1 O 0.5 0.5 0.5 1\n");
+    let err = read_cif_str(&text, &CifOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("Fe1: negative occupancy -0.2"));
+}
+
+#[test]
+fn a_full_occupant_with_rounding_excess_can_be_written() {
+    for rows in [
+        "Fe1 Fe 0 0 0 1.0000005\n",
+        "Fe1 Fe 0 0 0 0.5\nFe2 Fe 0 0 0 0.5000005\n",
+    ] {
+        let read = read_text(&cif("_space_group_IT_number 1\n", rows));
+        assert_eq!(read.sites[0].occupants[0].occupancy, 1.0);
+        let written = cifmi::write_cif_str(&read).unwrap();
+        let again = read_text(&written);
+        assert_eq!(again.sites, read.sites);
+        assert_eq!(cifmi::write_cif_str(&again).unwrap(), written);
+    }
+}
+
+#[test]
 fn negative_displacements_are_read_as_none() {
     let text = "data_b
 _cell_length_a 5
@@ -785,6 +841,101 @@ fn an_unreadable_oxidation_number_leaves_the_others_theirs() {
         .find(|d| d.kind == DiagnosticKind::IgnoredOxidationState)
         .expect("the unreadable number is reported");
     assert!(note.message.starts_with("Fe3+ (x)"), "{}", note.message);
+}
+
+#[test]
+fn missing_oxidation_numbers_do_not_take_another_types_number() {
+    let read = |types: &str| {
+        read_text(&cif(
+            &format!("loop_\n_atom_type_symbol\n_atom_type_oxidation_number\n{types}"),
+            "Fe1 Fe2+ 0 0 0 0.5\nFe2 Fe3+ 0 0 0 0.5\nFe3 Fe 0.5 0.5 0.5 1\n",
+        ))
+    };
+    for missing in ["?", ".", "bad"] {
+        let s = read(&format!("Fe2+ {missing}\nFe3+ 3\nFe {missing}\n"));
+        let mixed = &s.sites[0].occupants;
+        assert_eq!(mixed.len(), 2);
+        assert_eq!((mixed[0].oxidation, mixed[0].occupancy), (0.0, 0.5));
+        assert_eq!((mixed[1].oxidation, mixed[1].occupancy), (3.0, 0.5));
+        assert_eq!(s.sites[1].occupants[0].oxidation, 0.0);
+        assert_eq!(
+            kinds(&s).contains(&DiagnosticKind::IgnoredOxidationState),
+            missing == "bad"
+        );
+        let again = read_text(&cifmi::write_cif_str(&s).unwrap());
+        assert_eq!(again.sites, s.sites);
+    }
+    // A bare, unlisted type has no unique number when two are given.
+    for types in ["Fe2+ 2\nFe3+ 3\n", "Fe3+ 3\nFe2+ 2\n"] {
+        let s = read(types);
+        assert_eq!(s.sites[1].occupants[0].oxidation, 0.0);
+    }
+    // A single number can be read under the bare symbol, but cannot
+    // supply the number of a different charge.
+    let s = read("Fe3+ 3\n");
+    assert_eq!(s.sites[1].occupants[0].oxidation, 3.0);
+    assert_eq!(s.sites[0].occupants[0].oxidation, 0.0);
+}
+
+#[test]
+fn oxidation_table_matches_equivalent_charge_spellings() {
+    let s = read_text(&cif(
+        "loop_\n_atom_type_symbol\n_atom_type_oxidation_number\nLi+ 1\nO-2 -2\nFe3+ 2.8\nFe2+ 2\n",
+        "Li1 Li1+ 0 0 0 1\nO1 O2- 0.5 0.5 0.5 1\nFe1 Fe+3 0.5 0 0 1\n",
+    ));
+    let numbers: Vec<_> = s
+        .sites
+        .iter()
+        .map(|site| site.occupants[0].oxidation)
+        .collect();
+    assert_eq!(numbers, [1.0, -2.0, 2.8]);
+}
+
+#[test]
+fn bare_oxidation_numbers_match_charges_and_hyphenated_labels() {
+    let table = "loop_\n_atom_type_symbol\n_atom_type_oxidation_number\nLi 1\nO -2\nFe 3\n";
+    let numbers = |text: &str| {
+        read_text(text)
+            .sites
+            .iter()
+            .map(|site| site.occupants[0].oxidation)
+            .collect::<Vec<_>>()
+    };
+    let typed = cif(
+        table,
+        "Li1 Li+ 0 0 0 1\nO1 O2- 0.5 0 0 1\nFe1 Fe+3 0 0.5 0 1\nFe2 Fe2+ 0 0 0.5 1\n",
+    );
+    assert_eq!(numbers(&typed), [1.0, -2.0, 3.0, 0.0]);
+    let labels = cif(
+        table,
+        "Fe1-A 0 0 0 1\nO1-bridge 0.5 0 0 1\nFe2+ 0 0.5 0 1\n",
+    )
+    .replace("_atom_site_type_symbol\n", "");
+    assert_eq!(numbers(&labels), [3.0, -2.0, 0.0]);
+}
+
+#[test]
+fn unrelated_loops_do_not_assign_oxidation_numbers_by_row() {
+    let s = read_text(&cif(
+        "loop_\n_atom_type_symbol\nFe\nO\nloop_\n_atom_type_oxidation_number\n-2\n3\n",
+        "Fe1 Fe 0 0 0 1\nO1 O 0.5 0.5 0.5 1\n",
+    ));
+    assert!(s
+        .sites
+        .iter()
+        .all(|site| site.occupants[0].oxidation == 0.0));
+    assert!(kinds(&s).contains(&DiagnosticKind::IgnoredOxidationState));
+}
+
+#[test]
+fn an_oversized_multiplicity_cannot_be_an_order() {
+    let text = cif("_space_group_IT_number 2\n", "Fe1 Fe 0.1 0.2 0.3 1 1e22\n").replace(
+        "_atom_site_occupancy\n",
+        "_atom_site_occupancy\n_atom_site_symmetry_multiplicity\n",
+    );
+    let read = read_text(&text);
+    assert_eq!(read.atoms.len(), 2);
+    assert!(kinds(&read).contains(&DiagnosticKind::MultiplicityMismatch));
 }
 
 // ---------------------------------------------------------------------------

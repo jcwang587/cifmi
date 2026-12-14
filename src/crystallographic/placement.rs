@@ -257,7 +257,7 @@ fn column_holds_orders(drafts: &[Draft<'_>], stabilizers: &[Stabilizers], order:
         .fold((0, 0), |(m, o), (listed, orbit)| {
             (
                 m + usize::from(listed == orbit),
-                o + usize::from(listed * orbit == order),
+                o + usize::from(listed.checked_mul(orbit) == Some(order)),
             )
         });
     as_orders > as_multiplicities
@@ -310,10 +310,14 @@ fn prepare(
     let mut precisions: Vec<f64> = draft.spreads.iter().map(|s| s.precision).collect();
     let total: f64 = occupants.iter().map(|o| o.occupancy).sum();
     let mut overfull = None;
-    if total > 1.0 + OCCUPANCY_ROUNDING {
-        let uncertainty = draft.spreads.iter().map(|s| s.variance).sum::<f64>().sqrt();
-        let allowed = !significantly_overfull(total, uncertainty);
-        overfull = Some((format!("{label} ({total:.4})"), allowed));
+    // The rounding allowance applies to the sum of fractions. An
+    // individual occupancy above 1 cannot be written, even by rounding.
+    if total > 1.0 + OCCUPANCY_ROUNDING || occupants.iter().any(|o| o.occupancy > 1.0) {
+        if total > 1.0 + OCCUPANCY_ROUNDING {
+            let uncertainty = draft.spreads.iter().map(|s| s.variance).sum::<f64>().sqrt();
+            let allowed = !significantly_overfull(total, uncertainty);
+            overfull = Some((format!("{label} ({total:.4})"), allowed));
+        }
         for (o, precision) in occupants.iter_mut().zip(&mut precisions) {
             o.occupancy /= total;
             *precision /= total;

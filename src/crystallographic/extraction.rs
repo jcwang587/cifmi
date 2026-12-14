@@ -4,7 +4,7 @@
 
 use super::{some_of, OCCUPANCY_ROUNDING, SIGNIFICANT_UNCERTAINTIES};
 use crate::document::{Block, Column};
-use crate::element::Element;
+use crate::element::{parse_species, Element};
 use crate::lattice::Lattice;
 use crate::lexer::Value;
 use crate::options::CifOptions;
@@ -132,8 +132,21 @@ fn measured(value: &Value<'_>) -> Option<Result<Measured, ()>> {
     }
     let text = value.text.trim();
     let (written, digits) = match text.split_once('(') {
-        Some((written, rest)) => (written.trim(), rest.split(')').next()),
-        None => (text, None),
+        Some((written, rest)) => {
+            // The uncertainty is a suffix. Dropping text beyond a closing
+            // parenthesis can discard an exponent and change the value.
+            let Some(digits) = rest.strip_suffix(')') else {
+                return Some(Err(()));
+            };
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return Some(Err(()));
+            }
+            let Ok(digits) = digits.parse::<f64>() else {
+                return Some(Err(()));
+            };
+            (written.trim(), digits)
+        }
+        None => (text, 0.0),
     };
     let Some(value) = written.parse::<f64>().ok().filter(|v| v.is_finite()) else {
         return Some(Err(()));
@@ -143,9 +156,10 @@ fn measured(value: &Value<'_>) -> Option<Result<Measured, ()>> {
         .map_or((written, 0), |(m, e)| (m, e.parse::<i32>().unwrap_or(0)));
     let decimals = mantissa.split_once('.').map_or(0, |(_, d)| d.len()) as i32;
     let unit = 10f64.powi(exponent.saturating_sub(decimals));
-    let uncertainty = digits
-        .and_then(|digits| digits.trim().parse::<u32>().ok())
-        .map_or(0.0, |digits| f64::from(digits) * unit);
+    let uncertainty = digits * unit;
+    if !uncertainty.is_finite() {
+        return Some(Err(()));
+    }
     let whole = !mantissa.contains('.') && exponent == 0;
     Some(Ok(Measured {
         value,
@@ -305,12 +319,8 @@ fn formula_sum(block: &Block<'_>) -> Option<Contents> {
 /// [`formula_sum`]) times `_cell_formula_units_Z`, each precision times Z;
 /// `None` without Z.
 fn declared_contents(formula: &Contents, block: &Block<'_>) -> Option<Contents> {
-    let z = block.value("_cell_formula_units_z")?;
-    if z.is_placeholder() {
-        return None;
-    }
-    let z: f64 = z.text.split('(').next()?.trim().parse().ok()?;
-    if !(z.is_finite() && z > 0.0) {
+    let z = number(block.value("_cell_formula_units_z")?)?.ok()?;
+    if z <= 0.0 {
         return None;
     }
     Some(
@@ -517,8 +527,12 @@ fn to_fractional(block: &Block<'_>) -> Result<Affine, Error> {
         }
         Ok(Some((matrix, vector)))
     };
-    if let Some(transformation) = read("_atom_sites_fract_tran")? {
-        return Ok(transformation);
+    if let Some((matrix, vector)) = read("_atom_sites_fract_tran")? {
+        // A singular transformation would collapse distinct positions.
+        if inverse(&matrix).is_none() {
+            return Err(Error::cif("_atom_sites_fract_tran_matrix has no inverse"));
+        }
+        return Ok((matrix, vector));
     }
     if let Some((matrix, vector)) = read("_atom_sites_cartn_tran")? {
         let inverse = inverse(&matrix)
@@ -553,12 +567,9 @@ fn together(a: &Column<'_, '_>, b: &Column<'_, '_>) -> bool {
     }
 }
 
-/// The atom types' oxidation numbers, `_atom_type_oxidation_number` by
-/// `_atom_type_symbol`, also under the symbol with its charge removed where
-/// no type is listed under that symbol (`Fe` keeps its own number beside
-/// `Fe3+`). Each type keeps its own; a placeholder (`?`, `.`) leaves its type
-/// without one, and the types whose numbers cannot be read are returned to
-/// report.
+/// Oxidation numbers by exact type, including an explicit zero for a missing
+/// number. Equivalent charge spellings and bare elements are fallbacks only
+/// where all matching types agree. Unreadable values are returned to report.
 fn oxidation_states(block: &Block<'_>) -> (FxHashMap<String, f64>, Vec<String>) {
     let mut out = FxHashMap::default();
     let mut unreadable = Vec::new();
@@ -568,30 +579,55 @@ fn oxidation_states(block: &Block<'_>) -> (FxHashMap<String, f64>, Vec<String>) 
     ) else {
         return (out, unreadable);
     };
+    if !together(&symbols, &numbers) {
+        unreadable.push(
+            "_atom_type_symbol and _atom_type_oxidation_number are not given together".into(),
+        );
+        return (out, unreadable);
+    }
     let mut read = Vec::new();
-    for (i, symbol) in symbols.iter().enumerate() {
-        let Some(value) = numbers.get(i) else {
+    for (symbol, value) in symbols.iter().zip(numbers.iter()) {
+        // An explicit placeholder or unreadable entry takes precedence
+        // over a number from another type of the same element.
+        let oxidation = match number(value) {
+            Some(Ok(oxidation)) => oxidation,
+            Some(Err(())) => {
+                unreadable.push(format!("{} ({})", symbol.text, value.text));
+                0.0
+            }
+            None => 0.0,
+        };
+        read.push((symbol.text.to_string(), oxidation));
+    }
+    for (symbol, oxidation) in &read {
+        let Ok((element, charge)) = parse_species(symbol) else {
             continue;
         };
-        match number(value) {
-            Some(Ok(oxidation)) => read.push((symbol.text.to_string(), oxidation)),
-            Some(Err(())) => unreadable.push(format!("{} ({})", symbol.text, value.text)),
-            None => {}
+        let mut alias = |key| {
+            out.entry(key)
+                .and_modify(|existing| {
+                    if *existing != *oxidation {
+                        *existing = 0.0;
+                    }
+                })
+                .or_insert(*oxidation);
+        };
+        let bare = element.symbol();
+        alias(bare.to_owned());
+        if charge != 0 {
+            // A table may say Li+ where the site says Li1+ or Li+1.
+            // Use the table's number, never infer it from the spelling.
+            let sign = if charge < 0 { '-' } else { '+' };
+            let magnitude = charge.unsigned_abs();
+            alias(format!("{bare}{magnitude}{sign}"));
+            alias(format!("{bare}{sign}{magnitude}"));
+            if magnitude == 1 {
+                alias(format!("{bare}{sign}"));
+            }
         }
     }
-    for (symbol, oxidation) in &read {
-        let mut stripped = symbol.clone();
-        if stripped.ends_with(['+', ',', '-']) {
-            stripped.pop();
-        }
-        if stripped.ends_with(|c: char| c.is_ascii_digit()) {
-            stripped.pop();
-        }
-        out.insert(stripped, *oxidation);
-    }
-    for (symbol, oxidation) in &read {
-        out.insert(symbol.clone(), *oxidation);
-    }
+    // Explicit entries always override aliases, including placeholders.
+    out.extend(read);
     (out, unreadable)
 }
 
@@ -866,7 +902,13 @@ fn rows(
             options.frac_tolerance,
         )?;
         let occupancy = occupancy(at(&columns.occupancies, i), &label)?;
-        if !(occupancy.value > 0.0) {
+        if occupancy.value < 0.0 {
+            return Err(Error::cif(format!(
+                "{label}: negative occupancy {}",
+                occupancy.value
+            )));
+        }
+        if occupancy.value == 0.0 {
             notes.empty.push(label);
             continue;
         }
@@ -879,9 +921,21 @@ fn rows(
             formula,
             &mut notes,
         )?;
+        // A charged code may use a matching number from the bare
+        // element. In a label such as Fe1-A the hyphen is punctuation.
         let oxidation = oxidation_numbers
             .get(code)
-            .or_else(|| oxidation_numbers.get(element.symbol()))
+            .or_else(|| {
+                let bare = oxidation_numbers.get(element.symbol())?;
+                if !code.contains(['+', '-']) {
+                    return Some(bare);
+                }
+                match parse_species(code) {
+                    Ok((_, charge)) if f64::from(charge) == *bare => Some(bare),
+                    Err(_) if type_value.is_none() => Some(bare),
+                    _ => None,
+                }
+            })
             .copied()
             .unwrap_or(0.0);
         let u_iso = displacement(
