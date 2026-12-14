@@ -4,7 +4,7 @@
 
 use super::{some_of, OCCUPANCY_ROUNDING, SIGNIFICANT_UNCERTAINTIES};
 use crate::document::{Block, Column};
-use crate::element::Element;
+use crate::element::{parse_species, Element};
 use crate::lattice::Lattice;
 use crate::lexer::Value;
 use crate::options::CifOptions;
@@ -132,8 +132,21 @@ fn measured(value: &Value<'_>) -> Option<Result<Measured, ()>> {
     }
     let text = value.text.trim();
     let (written, digits) = match text.split_once('(') {
-        Some((written, rest)) => (written.trim(), rest.split(')').next()),
-        None => (text, None),
+        Some((written, rest)) => {
+            // The uncertainty is a suffix. Dropping text beyond a closing
+            // parenthesis can discard an exponent and change the value.
+            let Some(digits) = rest.strip_suffix(')') else {
+                return Some(Err(()));
+            };
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return Some(Err(()));
+            }
+            let Ok(digits) = digits.parse::<f64>() else {
+                return Some(Err(()));
+            };
+            (written.trim(), digits)
+        }
+        None => (text, 0.0),
     };
     let Some(value) = written.parse::<f64>().ok().filter(|v| v.is_finite()) else {
         return Some(Err(()));
@@ -143,9 +156,10 @@ fn measured(value: &Value<'_>) -> Option<Result<Measured, ()>> {
         .map_or((written, 0), |(m, e)| (m, e.parse::<i32>().unwrap_or(0)));
     let decimals = mantissa.split_once('.').map_or(0, |(_, d)| d.len()) as i32;
     let unit = 10f64.powi(exponent.saturating_sub(decimals));
-    let uncertainty = digits
-        .and_then(|digits| digits.trim().parse::<u32>().ok())
-        .map_or(0.0, |digits| f64::from(digits) * unit);
+    let uncertainty = digits * unit;
+    if !uncertainty.is_finite() {
+        return Some(Err(()));
+    }
     let whole = !mantissa.contains('.') && exponent == 0;
     Some(Ok(Measured {
         value,
@@ -305,12 +319,8 @@ fn formula_sum(block: &Block<'_>) -> Option<Contents> {
 /// [`formula_sum`]) times `_cell_formula_units_Z`, each precision times Z;
 /// `None` without Z.
 fn declared_contents(formula: &Contents, block: &Block<'_>) -> Option<Contents> {
-    let z = block.value("_cell_formula_units_z")?;
-    if z.is_placeholder() {
-        return None;
-    }
-    let z: f64 = z.text.split('(').next()?.trim().parse().ok()?;
-    if !(z.is_finite() && z > 0.0) {
+    let z = number(block.value("_cell_formula_units_z")?)?.ok()?;
+    if z <= 0.0 {
         return None;
     }
     Some(
@@ -517,8 +527,12 @@ fn to_fractional(block: &Block<'_>) -> Result<Affine, Error> {
         }
         Ok(Some((matrix, vector)))
     };
-    if let Some(transformation) = read("_atom_sites_fract_tran")? {
-        return Ok(transformation);
+    if let Some((matrix, vector)) = read("_atom_sites_fract_tran")? {
+        // A singular transformation would collapse distinct positions.
+        if inverse(&matrix).is_none() {
+            return Err(Error::cif("_atom_sites_fract_tran_matrix has no inverse"));
+        }
+        return Ok((matrix, vector));
     }
     if let Some((matrix, vector)) = read("_atom_sites_cartn_tran")? {
         let inverse = inverse(&matrix)
@@ -553,14 +567,81 @@ fn together(a: &Column<'_, '_>, b: &Column<'_, '_>) -> bool {
     }
 }
 
-/// The atom types' oxidation numbers, `_atom_type_oxidation_number` by
-/// `_atom_type_symbol`, also under the symbol with its charge removed where
-/// no type is listed under that symbol (`Fe` keeps its own number beside
-/// `Fe3+`). Each type keeps its own; a placeholder (`?`, `.`) leaves its type
-/// without one, and the types whose numbers cannot be read are returned to
-/// report.
-fn oxidation_states(block: &Block<'_>) -> (FxHashMap<String, f64>, Vec<String>) {
-    let mut out = FxHashMap::default();
+/// CIF atom types can use upper-case symbols. Normalize just the element
+/// prefix and leave the charge, including its sign, to the species parser.
+fn type_species(code: &str) -> Option<(Element, Option<i8>)> {
+    let code = code.trim();
+    let n = code.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if !(1..=2).contains(&n) {
+        return None;
+    }
+    let mut normalized = code.to_owned();
+    normalized[..1].make_ascii_uppercase();
+    normalized[1..n].make_ascii_lowercase();
+    let (element, charge) = parse_species(&normalized).ok()?;
+    // A signed zero (Fe0+) is distinct from a bare element (Fe).
+    Some((element, (n != code.len()).then_some(charge)))
+}
+
+#[derive(Default)]
+struct OxidationStates {
+    exact: FxHashMap<String, f64>,
+    by_species: FxHashMap<(Element, Option<i8>), f64>,
+    by_element: FxHashMap<Element, f64>,
+}
+
+impl OxidationStates {
+    fn insert(&mut self, code: &str, number: f64) {
+        self.exact.insert(code.to_owned(), number);
+        if let Some(species) = type_species(code) {
+            // Only an unambiguous number can supply a missing entry.
+            let agree = |old: &mut f64| {
+                if *old != number {
+                    *old = 0.0;
+                }
+            };
+            self.by_species
+                .entry(species)
+                .and_modify(agree)
+                .or_insert(number);
+            self.by_element
+                .entry(species.0)
+                .and_modify(agree)
+                .or_insert(number);
+        }
+    }
+
+    fn lookup(&self, code: &str, element: Element, label: bool) -> Option<f64> {
+        if let Some(&number) = self.exact.get(code) {
+            return Some(number);
+        }
+        let bare = self.by_species.get(&(element, None)).copied();
+        // The hyphen in a label such as Fe1-A is punctuation. A malformed
+        // charge such as Fe++3 must never borrow a bare element's number.
+        let hyphenated = label
+            && !code.contains('+')
+            && code
+                .split_once('-')
+                .is_some_and(|(_, part)| part.starts_with(|c: char| c.is_ascii_alphabetic()));
+        if !code.contains(['+', '-']) || hyphenated {
+            return bare.or_else(|| self.by_element.get(&element).copied());
+        }
+        let (symbol, charge) = type_species(code)?;
+        if symbol != element {
+            return None;
+        }
+        self.by_species
+            .get(&(element, charge))
+            .copied()
+            .or_else(|| bare.filter(|&number| Some(number) == charge.map(f64::from)))
+    }
+}
+
+/// Oxidation numbers by exact type, including an explicit zero for a missing
+/// number. Equivalent charge spellings and bare elements are fallbacks only
+/// where all matching types agree. Unreadable values are returned to report.
+fn oxidation_states(block: &Block<'_>) -> (OxidationStates, Vec<String>) {
+    let mut out = OxidationStates::default();
     let mut unreadable = Vec::new();
     let (Some(symbols), Some(numbers)) = (
         block.column("_atom_type_symbol"),
@@ -568,29 +649,24 @@ fn oxidation_states(block: &Block<'_>) -> (FxHashMap<String, f64>, Vec<String>) 
     ) else {
         return (out, unreadable);
     };
-    let mut read = Vec::new();
-    for (i, symbol) in symbols.iter().enumerate() {
-        let Some(value) = numbers.get(i) else {
-            continue;
+    if !together(&symbols, &numbers) {
+        unreadable.push(
+            "_atom_type_symbol and _atom_type_oxidation_number are not given together".into(),
+        );
+        return (out, unreadable);
+    }
+    for (symbol, value) in symbols.iter().zip(numbers.iter()) {
+        // An explicit placeholder or unreadable entry takes precedence
+        // over a number from another type of the same element.
+        let oxidation = match number(value) {
+            Some(Ok(oxidation)) => oxidation,
+            Some(Err(())) => {
+                unreadable.push(format!("{} ({})", symbol.text, value.text));
+                0.0
+            }
+            None => 0.0,
         };
-        match number(value) {
-            Some(Ok(oxidation)) => read.push((symbol.text.to_string(), oxidation)),
-            Some(Err(())) => unreadable.push(format!("{} ({})", symbol.text, value.text)),
-            None => {}
-        }
-    }
-    for (symbol, oxidation) in &read {
-        let mut stripped = symbol.clone();
-        if stripped.ends_with(['+', ',', '-']) {
-            stripped.pop();
-        }
-        if stripped.ends_with(|c: char| c.is_ascii_digit()) {
-            stripped.pop();
-        }
-        out.insert(stripped, *oxidation);
-    }
-    for (symbol, oxidation) in &read {
-        out.insert(symbol.clone(), *oxidation);
+        out.insert(&symbol.text, oxidation);
     }
     (out, unreadable)
 }
@@ -866,7 +942,13 @@ fn rows(
             options.frac_tolerance,
         )?;
         let occupancy = occupancy(at(&columns.occupancies, i), &label)?;
-        if !(occupancy.value > 0.0) {
+        if occupancy.value < 0.0 {
+            return Err(Error::cif(format!(
+                "{label}: negative occupancy {}",
+                occupancy.value
+            )));
+        }
+        if occupancy.value == 0.0 {
             notes.empty.push(label);
             continue;
         }
@@ -880,9 +962,7 @@ fn rows(
             &mut notes,
         )?;
         let oxidation = oxidation_numbers
-            .get(code)
-            .or_else(|| oxidation_numbers.get(element.symbol()))
-            .copied()
+            .lookup(code, element, type_value.is_none())
             .unwrap_or(0.0);
         let u_iso = displacement(
             at(&columns.u_iso, i),

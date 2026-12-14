@@ -107,6 +107,11 @@ pub fn parse_species(label: &str) -> Result<(Element, i8), Error> {
     } else {
         return Err(bad());
     };
+    // The one permitted sign has already been removed. Parsing a
+    // signed magnitude could reverse the charge or overflow on -128.
+    if !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(bad());
+    }
     let magnitude: i8 = if digits.is_empty() {
         1
     } else {
@@ -128,6 +133,13 @@ mod tests {
         assert_eq!(Element::from_symbol("D").unwrap().z(), 1);
         assert!(Element::from_symbol("Xx").is_err());
         assert!(Element::from_symbol("fe").is_err());
+    }
+
+    #[test]
+    fn species_reject_multiple_charge_signs() {
+        for label in ["Fe-3+", "Fe--3", "Fe++3", "Fe+-", "Fe-128-"] {
+            assert!(parse_species(label).is_err(), "{label}");
+        }
     }
 
     #[test]
